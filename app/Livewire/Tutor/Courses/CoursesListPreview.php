@@ -2,18 +2,24 @@
 
 namespace App\Livewire\Tutor\Courses;
 
+use App\Models\Person;
+use App\Models\User;
 use Livewire\Component;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Carbon;
 
 class CoursesListPreview extends Component
 {
+    /** Long sessions skip the login refresh; reload the tutor program at most hourly. */
+    private const TUTOR_PROGRAM_REFRESH_MINUTES = 60;
+
     public bool $showAll = false; // <-- übergibt die Ansichtseinstellung
     public $courses;
 
     public function mount(bool $showAll = false): void
     {
         $this->showAll = $showAll;
+        $this->refreshStaleTutorPrograms(Auth::user());
         $person = Auth::user()?->person;
 
         if (!$person) {
@@ -62,6 +68,26 @@ class CoursesListPreview extends Component
                 ->unique('id')
                 ->values();
         }
+    }
+
+    /**
+     * New UVS assignments reach this list only through a fresh tutor program
+     * (PersonApiUpdate -> CheckPersonsCourses). The job itself is unique for 15 minutes.
+     */
+    private function refreshStaleTutorPrograms(?User $user): void
+    {
+        if (! $user) {
+            return;
+        }
+
+        $threshold = now()->subMinutes(self::TUTOR_PROGRAM_REFRESH_MINUTES);
+
+        $user->persons()
+            ->where('role', 'tutor')
+            ->whereNotNull('person_id')
+            ->get()
+            ->filter(fn (Person $person) => ! $person->last_api_update || $person->last_api_update->lt($threshold))
+            ->each(fn (Person $person) => $person->apiupdate());
     }
 
     public function render()

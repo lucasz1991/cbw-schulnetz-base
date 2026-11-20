@@ -29,6 +29,9 @@ class CreateOrUpdateCourse implements ShouldQueue, ShouldBeUniqueUntilProcessing
     public int $tries = 6;
     public $backoff = [60, 300, 900];
 
+    /** A lost queue row must not block this course's import forever. */
+    public int $uniqueFor = 3600;
+
     /** Cooldown: innerhalb dieses Fensters nicht erneut syncen */
     private const COOLDOWN_MINUTES = 20;
 

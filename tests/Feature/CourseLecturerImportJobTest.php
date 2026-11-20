@@ -133,6 +133,31 @@ class CourseLecturerImportJobTest extends TestCase
         $this->assertSame(3,count(Access::assignments($course)));$this->assertFalse(Access::isSystemSync());
     }
 
+    /** A participant sync imported the course before UVS assigned the lecturer; the next import must show it. */
+    public function test_reimport_shows_course_to_lecturer_assigned_after_first_import():void
+    {
+        $course=Course::withoutEvents(fn()=>Course::create(['title'=>'Noch ohne Dozent','klassen_id'=>'26T01-1-BMFK','termin_id'=>'26T01',
+            'planned_start_date'=>'2026-10-19','planned_end_date'=>'2026-11-08','primary_tutor_person_id'=>null]));
+        $this->assertSame([],Person::find(11)->taughtCourses()->pluck('id')->all());
+        $this->api($this->response(0,false));(new CreateOrUpdateCourse('26T01-1-BMFK'))->handle();
+        $this->assertSame([$course->id],Person::find(11)->taughtCourses()->pluck('id')->all());
+        $this->assertTrue(Access::canView(User::find(1),$course->fresh()));
+    }
+
+    /** A conflict stored while the API rejected lecturers from other institutes must clear on the next ready import. */
+    public function test_reimport_replaces_earlier_conflict_without_lecturers():void
+    {
+        $course=Course::withoutEvents(fn()=>Course::create(['title'=>'Konflikt','klassen_id'=>'26T01-1-BMFK','termin_id'=>'26T01',
+            'planned_start_date'=>'2026-10-19','planned_end_date'=>'2026-11-08','primary_tutor_person_id'=>null,
+            'lecturer_plan'=>['version'=>1,'assignments'=>[],'person_ids'=>[],'status'=>'conflict','conflict'=>'Die Dozentenzuordnung muss im UVS geklärt werden.','incoming_revision'=>1]]));
+        $this->assertSame([],Person::find(11)->taughtCourses()->pluck('id')->all());
+        $this->api($this->response(2));(new CreateOrUpdateCourse('26T01-1-BMFK'))->handle();
+        $course=$course->fresh();
+        $this->assertSame('ready',$course->lecturer_plan['status']);
+        $this->assertSame([$course->id],Person::find(11)->taughtCourses()->pluck('id')->all());
+        $this->assertSame([$course->id],Person::where('person_id','1-0000002')->sole()->taughtCourses()->pluck('id')->all());
+    }
+
     public function test_legacy_import_keeps_existing_single_primary_teacher_structure():void
     {
         $this->api($this->response(0,false));(new CreateOrUpdateCourse('26T01-1-BMFK'))->handle();$course=Course::sole();

@@ -9,10 +9,15 @@ use Illuminate\Support\Facades\Log;
 
 class PersonUvsSyncService
 {
+    /**
+     * @param  bool  $forceCourseCheck  Re-check every listed course even if the program
+     *                                  data is unchanged; the per-course cooldown stays.
+     */
     public function sync(
         Person $person,
         ?array $providedStatusData = null,
         bool $withoutCooldown = false,
+        bool $forceCourseCheck = false,
     ): array
     {
         if (empty($person->person_id)) {
@@ -258,7 +263,7 @@ class PersonUvsSyncService
 
         $shouldDispatchCourseSync = $person->user_id != null
             && $person->programdata != null
-            && ($withoutCooldown || $programDataChanged || $lastApiUpdate == null || $lastApiUpdate->lt(now()->subDays(2)));
+            && ($withoutCooldown || $forceCourseCheck || $programDataChanged || $lastApiUpdate == null || $lastApiUpdate->lt(now()->subDays(2)));
 
         if ($shouldDispatchCourseSync) {
             $checkPersonsCoursesClass = 'App\\Jobs\\ApiUpdates\\CheckPersonsCourses';
@@ -279,6 +284,7 @@ class PersonUvsSyncService
                 'programdata_present' => $person->programdata != null,
                 'dispatch_check_persons_courses' => $shouldDispatchCourseSync,
                 'without_cooldown' => $withoutCooldown,
+                'force_course_check' => $forceCourseCheck,
             ]);
         }
 

@@ -22,6 +22,9 @@ class CheckPersonsCourses implements ShouldQueue, ShouldBeUniqueUntilProcessing
     public int $tries = 3;
     public $backoff = [10, 60, 180];
 
+    /** A lost queue row must not block this person's course check forever. */
+    public int $uniqueFor = 3600;
+
     // Fenster konfigurieren: Vergangenheit/Zukunft
     private const PAST_YEARS   = 2; // ab jetzt -2 Jahre
     private const FUTURE_YEARS = 1; // bis jetzt +1 Jahr

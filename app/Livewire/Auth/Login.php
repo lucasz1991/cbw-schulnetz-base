@@ -14,6 +14,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Password;
 use Illuminate\Validation\ValidationException;
 use Livewire\Component;
@@ -216,6 +217,7 @@ class Login extends Component
             if ($this->statusDataMarksTutor($statusData)) {
                 $this->applyTutorStatusToPerson($person, $statusData);
                 $tutorDetected = true;
+                $this->refreshTutorProgram($person, $statusData);
 
                 continue;
             }
@@ -232,6 +234,30 @@ class Login extends Component
         }
 
         return $user->fresh() ?? $user;
+    }
+
+    /**
+     * Lecturers keep their course list in programdata. Without this refresh, UVS
+     * assignments made after the first import reached the Schulnetz only through
+     * participant syncs. The forced check re-imports every listed course (the
+     * per-course cooldown still applies), so a new login always repairs the list.
+     */
+    protected function refreshTutorProgram(Person $person, array $statusData): void
+    {
+        // Without a staff id the sync cannot prove the tutor identity and would
+        // archive the person; keep the previous login behaviour in that case.
+        if (trim((string) ($statusData['mitarbeiter_id'] ?? '')) === '') {
+            return;
+        }
+
+        try {
+            app(PersonUvsSyncService::class)->sync($person, $statusData, forceCourseCheck: true);
+        } catch (\Throwable $e) {
+            Log::warning('Login: Tutorprogramm konnte nicht aktualisiert werden.', [
+                'person_pk' => $person->id,
+                'error' => $e->getMessage(),
+            ]);
+        }
     }
 
     protected function statusDataMarksTutor(array $statusData): bool
