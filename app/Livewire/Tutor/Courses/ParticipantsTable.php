@@ -36,7 +36,7 @@ class ParticipantsTable extends Component
 
     /**
      * Source-of-truth für UI Rendering pro Participant.
-     * Wird beim Load komplett rebuilt + bei apply/saveOne gezielt aktualisiert.
+     * Wird beim Laden aufgebaut und nach einer Einzelaktion gezielt aktualisiert.
      */
     public array $attendanceMap = [];
 
@@ -109,7 +109,9 @@ class ParticipantsTable extends Component
             // UI-Source-of-truth rebuilden
             $this->rebuildAttendanceMap();
 
-            $this->isDirty = false;
+            if ($this->isDirty) {
+                $this->dispatch('notify', type: 'error', message: 'UVS-Abgleich ausstehend. Bitte die betroffene Zeile prüfen.');
+            }
         } catch (\Throwable $e) {
             Log::error('ParticipantsTable.loadAttendance: Fehler', [
                 'day_id' => $day->id ?? null,
@@ -120,105 +122,56 @@ class ParticipantsTable extends Component
         }
     }
 
-    /**
-     * 1) lokal patchen (dirty)
-     * 2) sofort row-weise zu UVS syncen (wie Results)
-     */
     public function applyAndSaveOne(int $participantId, array $patch = []): void
     {
-        $this->apply($participantId, $patch);
-        $this->saveOne($participantId);
-        $this->loadAttendance();
+        $this->saveParticipantAttendance($participantId, Arr::only($patch, [
+            'present', 'excused', 'late_minutes', 'left_early_minutes',
+            'arrived_at', 'left_at', 'timestamps', 'note',
+        ]));
     }
 
-    /**
-     * Row-Sync zu UVS – KEIN global isLoadingApi.
-     * Wichtig: nach Sync wird attendanceMap + wrapper Inputs aktualisiert,
-     * damit UI sofort den frischen Stand zeigt (ohne loadAttendance()).
-     */
     public function saveOne(int $participantId): void
     {
+        $this->saveParticipantAttendance($participantId);
+    }
+
+    protected function saveParticipantAttendance(int $participantId, ?array $patch = null): void
+    {
         $day = $this->dayOrFail();
+        $service = app(CourseDayAttendanceSyncService::class);
 
         try {
-            /** @var CourseDayAttendanceSyncService $service */
-            $service = app(CourseDayAttendanceSyncService::class);
+            $ok = $patch === null
+                ? $service->syncToRemote($day, [$participantId])
+                : $service->saveAndSyncParticipant($day, $participantId, $patch);
 
-            $ok = $service->syncToRemote($day, [$participantId]);
-
-            // DB/Model frisch holen
             $day->refresh();
             $this->selectedDay = $day;
-
-            $fresh = data_get($day->attendance_data, "participants.$participantId", null);
-
-            /**
-             * WICHTIG:
-             * - Wenn UVS den Remote-Eintrag gelöscht hat, liefert load/pull häufig KEIN item mehr.
-             * - Dann wäre $fresh = null/[] und normalizeRow([]) -> present=false -> UI "unknown".
-             * - Lösung: Wenn $fresh leer ist, den zuletzt gesetzten UI-Zustand behalten
-             *   (oder einen Present-Default setzen).
-             */
-            if (empty($fresh) || !is_array($fresh)) {
-                // Wenn wir schon einen UI-Stand haben, behalten wir ihn
-                $fallback = $this->attendanceMap[$participantId] ?? null;
-
-                if ($fallback) {
-                    // sicherstellen, dass "anwesend" nicht als unknown endet
-                    $fallback['present']            = (bool)($fallback['present'] ?? true);
-                    $fallback['excused']            = (bool)($fallback['excused'] ?? false);
-                    $fallback['late_minutes']       = (int)($fallback['late_minutes'] ?? 0);
-                    $fallback['left_early_minutes'] = (int)($fallback['left_early_minutes'] ?? 0);
-
-                    $this->attendanceMap[$participantId] = $this->normalizeRow($fallback);
-
-                    $this->arriveInput[$participantId] = $fallback['arrived_at'] ?? null;
-                    $this->leaveInput[$participantId]  = $fallback['left_at'] ?? null;
-                    $this->noteInput[$participantId]   = $fallback['note'] ?? null;
-                } else {
-                    // Kein Fallback vorhanden -> setze "present" als Default
-                    $default = [
-                        'present'            => true,
-                        'excused'            => false,
-                        'late_minutes'       => 0,
-                        'left_early_minutes' => 0,
-                        'arrived_at'         => null,
-                        'left_at'            => null,
-                        'note'               => null,
-                    ];
-
-                    $this->attendanceMap[$participantId] = $this->normalizeRow($default);
-                    $this->arriveInput[$participantId]   = null;
-                    $this->leaveInput[$participantId]    = null;
-                    $this->noteInput[$participantId]     = null;
-                }
-            } else {
-                // Normalfall: frische Daten vorhanden -> UI updaten
-                $freshNormalized = $this->normalizeRow($fresh);
-
-                $this->attendanceMap[$participantId] = $freshNormalized;
-
-                $this->arriveInput[$participantId] = data_get($fresh, 'arrived_at');
-                $this->leaveInput[$participantId]  = data_get($fresh, 'left_at');
-                $this->noteInput[$participantId]   = data_get($fresh, 'note');
-            }
-
-            $this->isDirty = false;
+            $this->isDirty = $this->hasPendingAttendance($day);
+            $row = $this->currentRow($participantId);
+            $this->displayAttendanceRow($participantId, $row);
 
             if (! $ok) {
-                $this->dispatch('notify', type: 'error', message: "UVS-Sync fehlgeschlagen (#{$participantId}).");
+                $message = $this->isPendingAttendanceRow($row)
+                    ? "UVS-Abgleich ausstehend (#{$participantId}). Bitte den UVS-Bestand prüfen."
+                    : "Fehler beim Speichern (#{$participantId}).";
+                $this->dispatch('notify', type: 'error', message: $message);
             }
         } catch (\Throwable $e) {
+            if ($e instanceof \Symfony\Component\HttpKernel\Exception\HttpExceptionInterface
+                && in_array($e->getStatusCode(), [403, 404], true)) {
+                throw $e;
+            }
+
             Log::error('ParticipantsTable.saveOne: Fehler beim UVS-Sync', [
-                'day_id'         => $day->id ?? null,
+                'day_id' => $day->id,
                 'participant_id' => $participantId,
-                'error'          => $e->getMessage(),
+                'error' => $e->getMessage(),
             ]);
 
             $this->dispatch('notify', type: 'error', message: "Fehler beim Speichern (#{$participantId}).");
         }
     }
-
 
     #[On('calendarEventClick')]
     public function handleCalendarEventClick(...$args): void
@@ -381,67 +334,66 @@ class ParticipantsTable extends Component
 
     protected function rebuildAttendanceMap(): void
     {
+        $this->attendanceMap = [];
+        $this->arriveInput = [];
+        $this->leaveInput = [];
+        $this->noteInput = [];
+        $this->isDirty = false;
+
         if (! $this->selectedDay) {
-            $this->attendanceMap = [];
-            $this->arriveInput = [];
-            $this->leaveInput  = [];
-            $this->noteInput   = [];
             return;
         }
 
-        $att = $this->selectedDay->attendance_data ?? [];
-        $raw = Arr::get($att, 'participants', []);
-
-        $this->attendanceMap = collect($raw)
-            ->map(fn ($row) => $this->normalizeRow($row))
-            ->all();
-
-        foreach ($this->attendanceMap as $pid => $row) {
-            $this->arriveInput[$pid] = $row['arrived_at'] ?? null;
-            $this->leaveInput[$pid]  = $row['left_at'] ?? null;
-            $this->noteInput[$pid]   = $row['note'] ?? null;
+        foreach ((array) data_get($this->selectedDay->attendance_data, 'participants', []) as $pid => $row) {
+            $this->displayAttendanceRow((int) $pid, $row);
         }
+
+        $this->isDirty = $this->hasPendingAttendance($this->selectedDay);
+    }
+
+    protected function hasPendingAttendance(CourseDay $day): bool
+    {
+        return $day->course?->type !== 'coaching'
+            && collect(data_get($day->attendance_data, 'participants', []))
+                ->contains(fn ($row) => $this->isPendingAttendanceRow($row));
+    }
+
+    protected function isPendingAttendanceRow(mixed $row): bool
+    {
+        return is_array($row) && in_array($row['state'] ?? null, [
+            CourseDayAttendanceSyncService::STATE_DIRTY,
+            CourseDayAttendanceSyncService::STATE_DRAFT,
+        ], true);
+    }
+
+    protected function confirmedAttendanceRow(mixed $row): ?array
+    {
+        if ($this->selectedDay?->course?->type !== 'coaching' && $this->isPendingAttendanceRow($row)) {
+            $row = $row['previous_confirmed'] ?? null;
+        }
+
+        return is_array($row) && $row !== [] ? $row : null;
+    }
+
+    protected function displayAttendanceRow(int $participantId, mixed $row): void
+    {
+        $confirmed = $this->confirmedAttendanceRow($row);
+        if ($confirmed === null) {
+            unset($this->attendanceMap[$participantId]);
+        } else {
+            $this->attendanceMap[$participantId] = $this->normalizeRow($confirmed);
+        }
+
+        $this->arriveInput[$participantId] = $confirmed['arrived_at'] ?? null;
+        $this->leaveInput[$participantId] = $confirmed['left_at'] ?? null;
+        $this->noteInput[$participantId] = $confirmed['note'] ?? null;
     }
 
     protected function currentRow(int $participantId): ?array
     {
-        return Arr::get($this->selectedDay?->attendance_data, "participants.$participantId");
-    }
+        $row = Arr::get($this->selectedDay?->attendance_data, "participants.$participantId");
 
-    /**
-     * Lokal patchen + attendanceMap sofort updaten,
-     * damit UI sofort den geänderten Stand zeigt (noch bevor Sync durch ist).
-     */
-    protected function apply(int $participantId, array $patch): void
-    {
-        $day = $this->dayOrFail();
-
-        $patch['state'] = 'dirty';
-
-        // Model patchen
-        $day->setAttendance($participantId, $patch);
-
-        $this->selectedDay = $day;
-        $this->isDirty = true;
-
-        // attendanceMap patchen (UI)
-        $existing = $this->attendanceMap[$participantId] ?? $this->normalizeRow($this->currentRow($participantId) ?? []);
-        $merged   = array_replace_recursive($existing, $patch);
-
-        if (isset($patch['timestamps'])) {
-            $merged['in']  = $patch['timestamps']['in']  ?? ($existing['in']  ?? null);
-            $merged['out'] = $patch['timestamps']['out'] ?? ($existing['out'] ?? null);
-        }
-
-        if (array_key_exists('arrived_at', $patch)) $merged['arrived_at'] = $patch['arrived_at'];
-        if (array_key_exists('left_at',    $patch)) $merged['left_at']    = $patch['left_at'];
-
-        $this->attendanceMap[$participantId] = $this->normalizeRow($merged);
-
-        // wrapper Inputs aktualisieren
-        if (array_key_exists('arrived_at', $patch)) $this->arriveInput[$participantId] = $patch['arrived_at'];
-        if (array_key_exists('left_at',    $patch)) $this->leaveInput[$participantId]  = $patch['left_at'];
-        if (array_key_exists('note',       $patch)) $this->noteInput[$participantId]   = $patch['note'];
+        return is_array($row) && $row !== [] ? $row : null;
     }
 
     // ---- Actions (wie gehabt) ----
@@ -480,97 +432,29 @@ class ParticipantsTable extends Component
         ]);
     }
 
-    protected function persistLocalPresentDefault(int $participantId): void
-    {
-        $day = $this->dayOrFail();
-
-        $patch = [
-            // lokal als "Default anwesend" persistieren
-            'state'              => 'local',
-            'src_api_id'         => null,
-
-            'present'            => true,
-            'excused'            => false,
-            'late_minutes'       => 0,
-            'left_early_minutes' => 0,
-            'arrived_at'         => null,
-            'left_at'            => null,
-            'timestamps'         => ['in' => null, 'out' => null],
-            'note'               => null,
-        ];
-
-        // In attendance_data schreiben
-        $day->setAttendance($participantId, $patch);
-        $day->save();
-        $day->refresh();
- 
-        $this->selectedDay = $day;
-
-        // UI sofort konsistent halten
-        $this->attendanceMap[$participantId] = $this->normalizeRow($patch);
-        $this->arriveInput[$participantId]   = null;
-        $this->leaveInput[$participantId]    = null;
-        $this->noteInput[$participantId]     = null;
-    }
-
-
     public function markPresent(int $participantId): void
     {
         $day = $this->dayOrFail();
-
-        $participants = (array) data_get($day->attendance_data, 'participants', []);
-        $hadEntry = array_key_exists((string)$participantId, $participants) || array_key_exists($participantId, $participants);
-
-        // Patch für UI + Sync (wie gehabt)
+        $existing = $this->currentRow($participantId);
         $patch = [
-            'present'            => true,
-            'excused'            => false,
-            'late_minutes'       => 0,
+            'present' => true,
+            'excused' => false,
+            'late_minutes' => 0,
             'left_early_minutes' => 0,
-            'arrived_at'         => null,
-            'left_at'            => null,
-            'timestamps'         => ['in' => null, 'out' => null],
-            'note'               => null,
+            'arrived_at' => null,
+            'left_at' => null,
+            'timestamps' => ['in' => null, 'out' => null],
+            'note' => null,
         ];
 
-        if (! $hadEntry) {
-            // vorher "Unbekannt" -> nur lokal speichern, KEIN API
+        if ($day->course?->type === 'coaching'
+            || $existing === null
+            || (($existing['state'] ?? null) === 'local' && empty($existing['src_api_id']))) {
             $patch['state'] = 'local';
-
-            $day->setAttendance($participantId, $patch);
-            $day->save();
-            $day->refresh();
-
-            $this->selectedDay = $day;
-
-            $existing = $this->attendanceMap[$participantId]
-                ?? $this->normalizeRow($this->currentRow($participantId) ?? []);
-            $this->attendanceMap[$participantId] = $this->normalizeRow(array_replace_recursive($existing, $patch));
-
-            $this->arriveInput[$participantId] = null;
-            $this->leaveInput[$participantId]  = null;
-            $this->noteInput[$participantId]   = null;
-
-            $this->isDirty = false;
-            return;
         }
 
-        /**
-         * vorher gab es einen Eintrag (z.B. Fehlend/Teilweise/Entschuldigt)
-         * -> UVS muss gelöscht/überschrieben werden
-         *
-         * WICHTIG: Danach persistieren wir lokal einen Present-Default,
-         * damit loadAttendance()/rebuildAttendanceMap den Status NICHT zu unknown macht.
-         */
-        $this->apply($participantId, $patch);     // lokal patchen (dirty)
-        $this->saveOne($participantId);          // UVS Sync (delete)
-
-        $this->persistLocalPresentDefault($participantId); // ✅ entscheidender Schritt
-
-        $this->loadAttendance();                 // darf bleiben (UVS ist Master), present-default bleibt lokal erhalten
+        $this->saveParticipantAttendance($participantId, $patch);
     }
-
-
 
     public function markAbsent(int $participantId): void
     {
@@ -706,7 +590,7 @@ class ParticipantsTable extends Component
     protected function canEditTimes(int $participantId): bool
     {
         $row = $this->attendanceMap[$participantId]
-            ?? $this->normalizeRow($this->currentRow($participantId) ?? []);
+            ?? $this->normalizeRow($this->confirmedAttendanceRow($this->currentRow($participantId)));
 
         return (bool) ($row['present'] ?? false) === true;
     }
@@ -727,11 +611,6 @@ class ParticipantsTable extends Component
         }
     }
 
-/**
- * Rows für UI:
- * - hasEntry darf NICHT nur an attendance_data hängen, weil UVS bei "anwesend" keinen Item liefert
- * - attendanceMap ist deine UI Source-of-truth
- */
 public function getRowsProperty(): Collection
 {
     Access::guardTutorCourse($this->courseId);
@@ -739,7 +618,7 @@ public function getRowsProperty(): Collection
     if (! $day) return collect();
 
     $att = $day->attendance_data ?? [];
-    $map = Arr::get($att, 'participants', []);
+    $map = (array) Arr::get($att, 'participants', []);
 
     // IDs aus remote/local
     $allIds = collect(array_keys($map))->map(fn ($id) => (int) $id);
@@ -765,20 +644,15 @@ public function getRowsProperty(): Collection
         $participants = $rel->whereIn($qualifiedKey, $allIds)->get()->keyBy('id');
     }
 
-    // ✅ Datenquelle für UI = attendanceMap
     $rows = $allIds->map(function (int $pid) use ($participants, $map) {
-        $data = $this->attendanceMap[$pid]
-            ?? $this->normalizeRow($map[$pid] ?? null);
-
-        // ✅ FIX: "hasEntry" darf auch dann true sein, wenn attendance_data leer ist,
-        // aber attendanceMap bereits einen (lokalen) Zustand kennt.
-        $hasEntry = array_key_exists($pid, $this->attendanceMap) || array_key_exists($pid, $map);
+        $confirmed = $this->confirmedAttendanceRow($map[$pid] ?? null);
+        $display = $this->attendanceMap[$pid] ?? null;
 
         return [
             'id'       => $pid,
             'user'     => $participants[$pid] ?? null,
-            'data'     => $data,
-            'hasEntry' => $hasEntry,
+            'data'     => $display ?? $this->normalizeRow($confirmed),
+            'hasEntry' => $display !== null || $confirmed !== null,
         ];
     });
 

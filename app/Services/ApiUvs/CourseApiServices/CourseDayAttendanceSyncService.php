@@ -2,762 +2,614 @@
 
 namespace App\Services\ApiUvs\CourseApiServices;
 
+use App\Models\Course;
 use App\Models\CourseDay;
-use App\Models\Person;
+use App\Models\User;
 use App\Services\ApiUvs\ApiUvsService;
+use App\Services\Courses\CourseLecturerAccess;
+use App\Services\Courses\CourseLecturerEvidence;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 
 class CourseDayAttendanceSyncService
 {
-    protected ApiUvsService $api;
-
     protected const ENDPOINT_SYNC = '/api/course/courseday/syncattendancedata';
     protected const ENDPOINT_LOAD = '/api/course/courseday/loadattendancedata';
 
-    public const STATE_DIRTY  = 'dirty';
-    public const STATE_DRAFT  = 'draft';
+    public const STATE_DIRTY = 'dirty';
+    public const STATE_DRAFT = 'draft';
     public const STATE_SYNCED = 'synced';
     public const STATE_REMOTE = 'remote';
+    public const STATE_LOCAL = 'local';
 
-    /**
-     * Vollständig anwesend wird als neutrales UPDATE statt DELETE gepusht.
-     * (Wenn UVS zwingend delete braucht, auf false setzen.)
-     */
-    protected const FULLY_PRESENT_AS_UPDATE = false;
+    // Covers the pre-read, write and read-back, each with the API client's 20-second timeout.
+    private const WRITE_LOCK_SECONDS = 120;
 
-    public function __construct(ApiUvsService $api)
+    public function __construct(protected ApiUvsService $api)
     {
-        $this->api = $api;
     }
 
-    /* -------------------------------------------------------------------------
-     | Public API
-     * ---------------------------------------------------------------------- */
+    public function saveAndSyncParticipant(CourseDay $day, int $participantId, array $patch): bool
+    {
+        $stored = $this->withLockedDay($day, function (CourseDay $current) use ($participantId, $patch) {
+            abort_unless($current->course->participants()->whereKey($participantId)->exists(), 403);
 
-    /**
-     * SYNC:
-     * - Push: nur dirty/neu (optional: nur bestimmte local person ids)
-     * - Pull: nur die betreffenden Teilnehmer (optional: nur bestimmte local person ids)
-     */
+            $previous = $current->attendance_data['participants'][$participantId] ?? null;
+            $pending = $this->isPending($previous);
+            $local = $current->course->type === 'coaching'
+                || (($patch['state'] ?? null) === self::STATE_LOCAL
+                    && ! $pending && empty($previous['src_api_id']));
+
+            $data = array_intersect_key($patch, array_flip([
+                'present', 'excused', 'late_minutes', 'left_early_minutes',
+                'arrived_at', 'left_at', 'note', 'timestamps',
+            ]));
+            $data['state'] = $local ? self::STATE_LOCAL : self::STATE_DIRTY;
+            $data['previous_confirmed'] = $local
+                ? null
+                : ($pending ? ($previous['previous_confirmed'] ?? null) : $previous);
+            $current->setAttendance($participantId, $data);
+
+            return [$current, $local];
+        });
+
+        if ($stored === null) {
+            return false;
+        }
+
+        [$current, $local] = $stored;
+
+        return $local || $this->syncToRemote($current, [$participantId]);
+    }
+
     public function syncToRemote(CourseDay $day, ?array $onlyLocalPersonIds = null): bool
     {
-        if(auth()->user()) \App\Services\Courses\CourseLecturerEvidence::guardDay($day);
-        if ($day->course?->type === 'coaching') return true;
-        if (! $this->isSyncable($day)) {
-            Log::warning('CourseDayAttendanceSyncService.syncToRemote: day nicht syncbar.', [
-                'day_id'    => $day->id,
-                'course_id' => $day->course_id,
-            ]);
+        $day->loadMissing('course');
+        if ($day->course?->type === 'coaching') {
+            return true;
+        }
+        if (! $day->course?->termin_id || ! $day->date) {
             return false;
         }
 
-        [$changes, $localKeysForPush] = $this->mapAttendanceToUvsChangesDirtyOnly($day, $onlyLocalPersonIds);
-        $course=$day->course()->firstOrFail();
-        $claims=[];
-        if (\App\Services\Courses\CourseLecturerAccess::hasPlan($course)) {
-            $assignment=\App\Services\Courses\CourseLecturerAccess::currentAssignment($course,$day->date);
-            foreach ($localKeysForPush as $id) {
-                $row=data_get($day->attendance_data,"participants.$id",[]);
-                $actor=\App\Models\User::find($row['updated_by'] ?? 0);
-                if (!$assignment || ($row['lecturer_assignment_id'] ?? null)!==$assignment['assignment_id']
-                    || (int)($row['lecturer_plan_revision'] ?? -1)!==(int)$course->lecturer_plan_revision
-                    || !\App\Services\Courses\CourseLecturerAccess::canWriteDay($actor,$course,$day)) {
-                    Log::warning('Attendance push blocked: lecturer responsibility changed.', ['day_id'=>$day->id]);
-                    return false;
-                }
+        // The day-wide job and individual actions use the same UVS key, even across local courses.
+        $key = 'uvs-attendance:'.hash('sha256', $day->course->termin_id.'|'.$day->date->toDateString());
+
+        return Cache::lock($key, self::WRITE_LOCK_SECONDS)->get(function () use ($day, $onlyLocalPersonIds) {
+            $current = $day->fresh('course');
+            if (! $current || ! $this->sameTarget($day, $current)) {
+                return false;
             }
-            $claims=['klassen_id'=>$course->klassen_id,'mitarbeiter_id'=>$assignment['mitarbeiter_id'] ?? null,
-                'lecturer_assignment_id'=>$assignment['assignment_id'] ?? null,
-                'lecturer_plan_revision'=>(int)$course->lecturer_plan_revision];
-        }
+            if (auth()->user()) {
+                CourseLecturerEvidence::guardDay($current);
+            }
 
-        $teilnehmerIds = $this->collectTeilnehmerIds($day, $onlyLocalPersonIds);
-
-        if (empty($teilnehmerIds) && empty($changes)) {
-            return true;
-        }
-
-        $payload = [
-            'termin_id'      => (string) $day->course->termin_id,
-            'date'           => $day->date->toDateString(),
-            'teilnehmer_ids' => $teilnehmerIds,
-            'changes'        => $changes,
-        ];
-
-        $response = $this->api->request('POST', self::ENDPOINT_SYNC, array_merge($payload,$claims), []);
-
-        if (! empty($response['ok'])) {
-            $this->markRowsSyncedAfterPush($day, $localKeysForPush);
-            $this->applySyncResponseSafe($day, $response, $onlyLocalPersonIds);
-            return true;
-        }
-
-        Log::error('CourseDayAttendanceSyncService.syncToRemote: UVS-Response nicht ok.', [
-            'day_id'   => $day->id,
-            'response' => $response,
-        ]);
-
-        return false;
+            return $this->syncPendingRows($current, $onlyLocalPersonIds);
+        });
     }
 
-    /**
-     * LOAD (Pull-only, UVS ist Master):
-     *
-     * - Wenn UVS Items liefert: ersetzt lokale attendance_data vollständig (participants komplett neu)
-     * - Wenn UVS nichts liefert: attendance_data wird komplett neu initialisiert (leer)
-     */
+    private function syncPendingRows(CourseDay $day, ?array $onlyLocalPersonIds): bool
+    {
+        $stored = $day->attendance_data['participants'] ?? [];
+        if ($onlyLocalPersonIds !== null) {
+            $stored = array_intersect_key($stored, array_flip(array_map('intval', $onlyLocalPersonIds)));
+        }
+        $pending = array_filter($stored, fn ($row) => $this->isPending($row));
+        if ($pending === []) {
+            return true;
+        }
+
+        $contracts = $this->participantContracts($day);
+        $institute = filter_var($day->course->institut_id, FILTER_VALIDATE_INT);
+        if ($institute === false) {
+            return false;
+        }
+
+        $course = $day->course;
+        $hasPlan = CourseLecturerAccess::hasPlan($course);
+        $assignment = $hasPlan ? CourseLecturerAccess::currentAssignment($course, $day->date) : null;
+        $plans = [];
+        foreach ($pending as $id => $row) {
+            $contract = $contracts[$id] ?? null;
+            if ($contract === null || ($hasPlan && ! $this->matchesAssignment($day, $row, $assignment))) {
+                continue;
+            }
+
+            $attempt = $row['uvs_confirmation_pending'] ?? null;
+            if ($attempt !== null && $attempt !== $this->attemptTarget($day, $contract)) {
+                continue;
+            }
+
+            $change = $this->mapChange($day, $row, $contract, $institute);
+            $plans[$id] = [
+                'contract' => $contract,
+                'change' => $change,
+                'readFirst' => $attempt !== null || $change === null || $change['action'] === 'delete',
+            ];
+        }
+
+        $requiresRead = array_filter($plans, static fn (array $plan) => $plan['readFirst']);
+        $before = $requiresRead === []
+            ? []
+            : $this->readRows($day, array_column($requiresRead, 'contract'));
+        $confirmed = [];
+        $writes = [];
+        foreach ($plans as $id => $plan) {
+            $change = $plan['change'];
+            if ($plan['readFirst']) {
+                if ($before === null) {
+                    continue;
+                }
+                $items = $before[$plan['contract']] ?? [];
+                if (count($items) > 1 || ($items !== [] && (int) $items[0]['institut_id'] !== $institute)) {
+                    continue;
+                }
+
+                if ($change === null || $change['action'] === 'delete') {
+                    if ($items === []) {
+                        $confirmed[$id] = null;
+                        continue;
+                    }
+                    // A local row without a UVS UID cannot authorize a deletion.
+                    if ($change === null || $this->uid($items[0]['uid']) !== $this->uid($pending[$id]['src_api_id'] ?? null)) {
+                        continue;
+                    }
+                } else {
+                    $expected = $this->uid($pending[$id]['src_api_id'] ?? null);
+                    $found = $this->uid($items[0]['uid'] ?? null);
+                    if ($expected !== null && $expected !== $found) {
+                        continue;
+                    }
+                    if ($items !== []) {
+                        if ($this->matchesChange($items[0], $change)) {
+                            $confirmed[$id] = $found;
+                            continue;
+                        }
+                        if ($expected === null) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            $writes[$id] = $change;
+        }
+
+        $sent = $this->recordWriteAttempt($day, $writes, $pending, $contracts);
+        if ($sent !== []) {
+            $writes = array_intersect_key($writes, $sent);
+            $pending = array_replace($pending, $sent);
+            $confirmed += $this->sendChanges($day, $writes, $sent, $assignment);
+        }
+
+        $applied = $this->updateMatchingRows(
+            $day,
+            array_intersect_key($pending, $confirmed),
+            $contracts,
+            static function (array $row, int $id) use ($confirmed, $pending): array {
+                $saved = $pending[$id];
+                $saved['src_api_id'] = $confirmed[$id];
+                $saved['state'] = $confirmed[$id] === null ? self::STATE_LOCAL : self::STATE_SYNCED;
+                unset($saved['previous_confirmed'], $saved['uvs_confirmation_pending']);
+                if ($row === $pending[$id]) {
+                    return $saved;
+                }
+
+                // This request confirmed a prior value. Keep the newer intent and carry forward only its UVS baseline.
+                $row['src_api_id'] = $saved['src_api_id'];
+                $row['previous_confirmed'] = $saved;
+                return $row;
+            },
+            true,
+            true,
+        );
+
+        return count(array_filter($applied, fn (array $row) => ! $this->isPending($row))) === count($pending);
+    }
+
+    private function matchesAssignment(CourseDay $day, array $row, ?array $assignment): bool
+    {
+        if (! $assignment
+            || ($row['lecturer_assignment_id'] ?? null) !== $assignment['assignment_id']
+            || (int) ($row['lecturer_plan_revision'] ?? -1) !== (int) $day->course->lecturer_plan_revision) {
+            return false;
+        }
+
+        $actor = User::find($row['updated_by'] ?? 0);
+
+        return CourseLecturerAccess::canWriteDay($actor, $day->course, $day);
+    }
+
+    private function recordWriteAttempt(CourseDay $day, array $writes, array $pending, array $contracts): array
+    {
+        return $this->updateMatchingRows(
+            $day,
+            array_intersect_key($pending, $writes),
+            $contracts,
+            function (array $row, int $id) use ($day, $contracts): array {
+                // Persist before HTTP so an interrupted request is checked before sending again.
+                $row['uvs_confirmation_pending'] = $this->attemptTarget($day, $contracts[$id]);
+
+                return $row;
+            },
+        );
+    }
+
+    private function sendChanges(CourseDay $day, array $writes, array $sent, ?array $assignment): array
+    {
+        $contracts = array_column($writes, 'teilnehmer_id');
+        $payload = $this->payload($day, $contracts) + ['changes' => array_values($writes)];
+        if ($day->course->klassen_id) {
+            $payload['klassen_id'] = $day->course->klassen_id;
+        }
+        if ($assignment) {
+            $payload['mitarbeiter_id'] = $assignment['mitarbeiter_id'] ?? null;
+            $payload['lecturer_assignment_id'] = $assignment['assignment_id'];
+            $payload['lecturer_plan_revision'] = (int) $day->course->lecturer_plan_revision;
+        }
+
+        $response = $this->api->request('POST', self::ENDPOINT_SYNC, $payload, []);
+        $body = $this->responseBody($response, $day, $contracts);
+        $results = $body['pushed']['results'] ?? null;
+        if (! is_array($results) || ! array_is_list($results)) {
+            Log::warning('Attendance write without valid UVS confirmation.', [
+                'day_id' => $day->id,
+                'status' => $response['status'] ?? null,
+            ]);
+            return [];
+        }
+
+        $confirmed = [];
+        $verifyDeleted = [];
+        foreach ($writes as $id => $change) {
+            $matches = array_values(array_filter($results, static fn ($result) => is_array($result)
+                && ($result['teilnehmer_id'] ?? null) === $change['teilnehmer_id']
+                && ($result['date'] ?? null) === $change['date']));
+            if (count($matches) !== 1) {
+                continue;
+            }
+
+            $result = $matches[0];
+            $action = $result['action'] ?? null;
+            $uid = $this->uid($result['uid'] ?? null);
+            if ($change['action'] === 'delete') {
+                if ($action === 'noop_delete') {
+                    $confirmed[$id] = null;
+                } elseif ($action === 'deleted' && $uid !== null && $uid === $this->uid($sent[$id]['src_api_id'] ?? null)) {
+                    $verifyDeleted[$id] = $change['teilnehmer_id'];
+                }
+            } elseif ($uid !== null && in_array($action, ['created', 'updated'], true)) {
+                $confirmed[$id] = $uid;
+            }
+        }
+
+        if ($verifyDeleted !== []) {
+            $remaining = $this->readRows($day, array_values($verifyDeleted));
+            if ($remaining !== null) {
+                foreach ($verifyDeleted as $id => $contract) {
+                    if (empty($remaining[$contract])) {
+                        $confirmed[$id] = null;
+                    }
+                }
+            }
+        }
+
+        return $confirmed;
+    }
+
     public function loadFromRemote(CourseDay $day, ?array $onlyLocalPersonIds = null): bool
     {
-        if(auth()->user() && !\App\Services\Courses\CourseLecturerAccess::isSystemSync())
-            \App\Services\Courses\CourseLecturerEvidence::guardDay($day);
-        if ($day->course?->type === 'coaching') return true;
-        if (! $this->isSyncable($day)) {
-            Log::warning('CourseDayAttendanceSyncService.loadFromRemote: day nicht loadbar.', [
-                'day_id'    => $day->id,
-                'course_id' => $day->course_id,
-            ]);
+        $day = $day->fresh('course');
+        if (! $day || ! $day->course) {
             return false;
         }
-
-        $teilnehmerIds = $this->collectTeilnehmerIds($day, $onlyLocalPersonIds);
-
-        if (empty($teilnehmerIds)) {
-            $this->resetAttendanceData($day);
+        if (auth()->user() && ! CourseLecturerAccess::isSystemSync()) {
+            CourseLecturerEvidence::guardDay($day);
+        }
+        if ($day->course->type === 'coaching') {
             return true;
         }
-
-        $payload = [
-            'termin_id'      => (string) $day->course->termin_id,
-            'date'           => $day->date->toDateString(),
-            'teilnehmer_ids' => $teilnehmerIds,
-        ];
-
-        $response = $this->api->request('POST', self::ENDPOINT_LOAD, $payload, []);
-
-        if (empty($response['ok'])) {
-            Log::error('CourseDayAttendanceSyncService.loadFromRemote: UVS-Response nicht ok.', [
-                'day_id'   => $day->id,
-                'response' => $response,
-            ]);
+        if (! $day->course->termin_id || ! $day->date) {
             return false;
         }
 
-        $this->applyLoadResponseHardReplace($day, $response, $onlyLocalPersonIds);
-
-        return true;
-    }
-
-    /* -------------------------------------------------------------------------
-     | Hard replace / reset (LOAD)
-     * ---------------------------------------------------------------------- */
-
-    protected function applyLoadResponseHardReplace(CourseDay $day, array $response, ?array $onlyLocalPersonIds = null): void
-    {
-        $outerData = $response['data'] ?? [];
-        $innerData = $outerData['data'] ?? $outerData;
-
-        $pulled = $innerData['pulled'] ?? null;
-        $items  = (is_array($pulled) && ! empty($pulled['items'])) ? $pulled['items'] : [];
-
-        if (empty($items)) {
-            $this->resetAttendanceData($day);
-            return;
-        }
-
-        $only = null;
-        if (is_array($onlyLocalPersonIds) && ! empty($onlyLocalPersonIds)) {
-            $only = array_map('intval', $onlyLocalPersonIds);
-        }
-
-        $participantsRel = $day->course->participants ?? collect();
-
-        if ($participantsRel->isEmpty()) {
-            $this->resetAttendanceData($day);
-            return;
-        }
-
-        if ($only !== null) {
-            $participantsRel = $participantsRel->filter(fn ($p) => in_array((int) $p->id, $only, true));
-        }
-
-        $localIds = $participantsRel->pluck('id')->map(fn ($id) => (int) $id)->values()->all();
-        if (empty($localIds)) {
-            $this->resetAttendanceData($day);
-            return;
-        }
-
-        $persons = Person::whereIn('id', $localIds)->get()->keyBy('id');
-
-        // Map: teilnehmer_id => [localPersonId...]
-        $tnToLocal = [];
-        foreach ($localIds as $localId) {
-            $p = $persons->get($localId);
-            if ($p && ! empty($p->teilnehmer_id)) {
-                $tnToLocal[(string) $p->teilnehmer_id][] = $localId;
+        $contracts = $this->participantContracts($day);
+        if ($onlyLocalPersonIds !== null) {
+            $requested = array_unique(array_map('intval', $onlyLocalPersonIds));
+            $contracts = array_intersect_key($contracts, array_flip($requested));
+            if (count($contracts) !== count($requested)) {
+                return false;
             }
         }
+        if ($contracts === []) {
+            return false;
+        }
 
-        [$courseStart, $courseEnd, $totalMinutes] = $this->computeCourseTimes($day);
+        $institute = filter_var($day->course->institut_id, FILTER_VALIDATE_INT);
+        if ($institute === false) {
+            return false;
+        }
+        $items = $this->readRows($day, array_values($contracts));
+        if ($items === null) {
+            return false;
+        }
 
-        $now    = Carbon::now();
-        $nowStr = $now->toDateTimeString();
-        $dayIso = $day->date?->toDateString();
+        $existing = $day->attendance_data['participants'] ?? [];
+        $expected = [];
+        $remote = [];
+        $complete = true;
+        foreach ($contracts as $id => $contract) {
+            $row = $existing[$id] ?? null;
+            if ($this->isPending($row)) {
+                continue;
+            }
 
-        $newParticipants = [];
+            $entries = $items[$contract] ?? [];
+            if (count($entries) > 1 || ($entries !== [] && (int) $entries[0]['institut_id'] !== $institute)) {
+                $complete = false;
+                continue;
+            }
+            if ($entries === [] && ($row['present'] ?? false) && empty($row['src_api_id'])) {
+                continue;
+            }
 
-        foreach ($items as $item) {
-            $uid          = $item['uid']            ?? null;
-            $teilnehmerId = $item['teilnehmer_id']  ?? null;
-            $fehlDatumIso = $item['fehl_datum_iso'] ?? null;
+            $expected[$id] = $row;
+            $remote[$id] = $entries === [] ? null : $this->fromRemote($day, $entries[0], $row);
+        }
 
-            if (! $teilnehmerId || empty($tnToLocal[(string) $teilnehmerId])) continue;
-            if ($dayIso && $fehlDatumIso && $fehlDatumIso !== $dayIso) continue;
+        $this->updateMatchingRows(
+            $day, $expected, $contracts,
+            static fn (?array $row, int $id) => $remote[$id],
+            true,
+        );
 
-            $fehlStdRemote   = (float) ($item['fehl_std'] ?? 0.0);
-            $fehlGrundRemote = (string) ($item['fehl_grund'] ?? '');
-            $fehlBemRemote   = trim((string) ($item['fehl_bem'] ?? ''));
+        return $complete;
+    }
 
-            $gekommenRemote  = $this->normalizeRemoteTime($item['gekommen'] ?? null);
-            $gegangenRemote  = $this->normalizeRemoteTime($item['gegangen'] ?? null);
+    private function updateMatchingRows(
+        CourseDay $day,
+        array $expected,
+        array $contracts,
+        callable $update,
+        bool $synced = false,
+        bool $preserveNewerIntent = false,
+    ): array {
+        if ($expected === []) {
+            return [];
+        }
 
-            $gekommenCarbon = $this->parseTimeOnDay($day->date, $gekommenRemote);
-            $gegangenCarbon = $this->parseTimeOnDay($day->date, $gegangenRemote);
+        return $this->withLockedDay($day, function (CourseDay $current) use ($expected, $contracts, $update, $synced, $preserveNewerIntent) {
+            $currentContracts = $this->participantContracts($current);
+            $attendance = $current->attendance_data ?? CourseDay::makeDefaultAttendance($current);
+            $applied = [];
+            foreach ($expected as $id => $row) {
+                if (($currentContracts[$id] ?? null) !== $contracts[$id]) {
+                    continue;
+                }
 
-            foreach ($tnToLocal[(string) $teilnehmerId] as $localPersonId) {
-                $row = [
-                    'present'            => null,
-                    'excused'            => false,
-                    'late_minutes'       => null,
-                    'left_early_minutes' => null,
-                    'note'               => $fehlBemRemote !== '' ? $fehlBemRemote : '',
-                    'timestamps'         => ['in' => null, 'out' => null],
-                    'arrived_at'         => $gekommenRemote,
-                    'left_at'            => $gegangenRemote,
-                    'src_api_id'         => $uid,
-                    'state'              => self::STATE_REMOTE,
-                    'created_at'         => $nowStr,
-                    'updated_at'         => $nowStr,
-                ];
+                $currentRow = $attendance['participants'][$id] ?? null;
+                $attempt = $row['uvs_confirmation_pending'] ?? null;
+                if ($currentRow !== $row && ! ($preserveNewerIntent && $attempt !== null
+                    && $this->isPending($currentRow) && ($currentRow['uvs_confirmation_pending'] ?? null) === $attempt)) {
+                    continue;
+                }
 
-                $this->hydrateLateEarlyMinutes($row, $courseStart, $courseEnd, $gekommenCarbon, $gegangenCarbon);
-
-                $hasAnyTime = (bool) ($gekommenCarbon || $gegangenCarbon);
-                if ($hasAnyTime) {
-                    $row['present'] = true;
+                $applied[$id] = $update($currentRow, $id);
+                if ($applied[$id] === null) {
+                    unset($attendance['participants'][$id]);
                 } else {
-                    if ($totalMinutes > 0) {
-                        $totalHours     = $totalMinutes / 60.0;
-                        $row['present'] = $fehlStdRemote < ($totalHours - 0.01);
-                    } else {
-                        $row['present'] = false;
-                    }
+                    $attendance['participants'][$id] = $applied[$id];
                 }
-
-                $reverse = $this->reverseMapReasonCode($fehlGrundRemote);
-
-                if ($reverse['excused'] !== null) {
-                    $row['excused'] = $reverse['excused'];
-                }
-                if (! $hasAnyTime && $reverse['present'] !== null) {
-                    $row['present'] = $reverse['present'];
-                }
-
-                $newParticipants[(int) $localPersonId] = $row;
             }
-        }
 
-        $attendance = $this->freshAttendanceDataSkeleton($day);
-
-        // Bestehende lokale "present"-Defaults behalten
-        $existingParticipants = data_get($day->attendance_data, 'participants', []);
-        if (!is_array($existingParticipants)) $existingParticipants = [];
-
-        $kept = [];
-        foreach ($existingParticipants as $pid => $row) {
-            if (!is_array($row)) continue;
-
-            $present  = array_key_exists('present', $row) ? (bool)$row['present'] : false;
-            $srcApiId = $row['src_api_id'] ?? null;
-
-            if ($present && empty($srcApiId)) {
-                $kept[(int)$pid] = $row;
+            if ($applied !== []) {
+                $current->attendance_data = $attendance;
+                $current->attendance_updated_at = now();
+                if ($synced) {
+                    $current->attendance_last_synced_at = now();
+                }
+                CourseLecturerAccess::runAsSystem(fn () => $current->save());
             }
-        }
 
-        // Remote überschreibt lokal (Source of truth)
-        foreach ($newParticipants as $pid => $row) {
-            $kept[(int)$pid] = $row;
-        }
-
-        $attendance['participants'] = $kept;
-
-        $day->attendance_data           = $attendance;
-        $day->attendance_updated_at     = $now;
-        $day->attendance_last_synced_at = $now;
-        \App\Services\Courses\CourseLecturerAccess::runAsSystem(fn()=>$day->save());
-
+            return $applied;
+        }) ?? [];
     }
 
-protected function resetAttendanceData(CourseDay $day): void
-{
-    $now = Carbon::now();
-
-    // Skeleton wie gehabt
-    $attendance = $this->freshAttendanceDataSkeleton($day);
-
-    // NEU: lokale "anwesend"-Defaults behalten (present=true ohne src_api_id)
-    $existingParticipants = data_get($day->attendance_data, 'participants', []);
-    if (!is_array($existingParticipants)) $existingParticipants = [];
-
-    $kept = [];
-    foreach ($existingParticipants as $pid => $row) {
-        if (!is_array($row)) continue;
-
-        $present  = array_key_exists('present', $row) ? (bool)$row['present'] : false;
-        $srcApiId = $row['src_api_id'] ?? null;
-
-        // Nur local-present ohne Remote-UID behalten
-        if ($present && empty($srcApiId)) {
-            $kept[(int)$pid] = $row;
-        }
-    }
-
-    $attendance['participants'] = $kept;
-
-    $day->attendance_data           = $attendance;
-    $day->attendance_updated_at     = $now;
-    $day->attendance_last_synced_at = $now;
-    \App\Services\Courses\CourseLecturerAccess::runAsSystem(fn()=>$day->save());
-}
-
-
-    protected function freshAttendanceDataSkeleton(CourseDay $day): array
+    private function withLockedDay(CourseDay $day, callable $work): mixed
     {
-        $nowStr = Carbon::now()->toDateTimeString();
+        $day->loadMissing('course');
 
+        return $day->getConnection()->transaction(function () use ($day, $work) {
+            $course = Course::withoutEvents(fn () => $day->course()->lockForUpdate()->first());
+            $current = $day->newQuery()->where('course_id', $day->course_id)->lockForUpdate()->find($day->getKey());
+            if (! $course || ! $current) {
+                return null;
+            }
+            $current->setRelation('course', $course);
+
+            return $this->sameTarget($day, $current) ? $work($current) : null;
+        });
+    }
+
+    private function sameTarget(CourseDay $old, CourseDay $current): bool
+    {
+        return (int) $old->course_id === (int) $current->course_id
+            && $old->date?->toDateString() === $current->date?->toDateString()
+            && $old->course?->type === $current->course?->type
+            && (string) $old->course?->termin_id === (string) $current->course?->termin_id
+            && (string) $old->course?->klassen_id === (string) $current->course?->klassen_id
+            && (string) $old->course?->institut_id === (string) $current->course?->institut_id;
+    }
+
+    private function participantContracts(CourseDay $day): array
+    {
+        $participants = $day->course->participants()->get();
+        $ids = $participants->pluck('enrollment.teilnehmer_id', 'id')
+            ->map(static fn ($id) => trim((string) $id))->all();
+        $counts = array_count_values($ids);
+        $contracts = [];
+        foreach ($participants as $person) {
+            $contract = $ids[$person->id];
+            $term = trim((string) $person->enrollment->termin_id);
+            $class = trim((string) $person->enrollment->klassen_id);
+            if ($contract === '' || $counts[$contract] !== 1
+                || ($term !== '' && $term !== (string) $day->course->termin_id)
+                || ($class !== '' && $class !== (string) $day->course->klassen_id)) {
+                continue;
+            }
+
+            $contracts[(int) $person->id] = $contract;
+        }
+
+        return $contracts;
+    }
+
+    private function attemptTarget(CourseDay $day, string $contract): array
+    {
         return [
-            'status' => [
-                'start'      => 0,
-                'end'        => 0,
-                'state'      => null,
-                'created_at' => $nowStr,
-                'updated_at' => $nowStr,
-            ],
-            'meta' => [
-                'termin_id' => (string) ($day->course->termin_id ?? ''),
-                'date'      => $day->date?->toDateString(),
-                'source'    => 'remote-load',
-            ],
-            'participants' => [],
+            'termin_id' => (string) $day->course->termin_id,
+            'date' => $day->date->toDateString(),
+            'teilnehmer_id' => $contract,
         ];
     }
 
-    /**
-     * Lokal behalten wir ausschließlich "anwesend" (present=true) Einträge,
-     * die KEINE src_api_id besitzen (also nicht aus dem UVS stammen).
-     * Alle anderen lokalen-only Einträge werden entfernt.
-     */
-    protected function keepLocalPresentOnly(array $participants): array
+    private function payload(CourseDay $day, array $contracts): array
     {
-        $kept = [];
+        return [
+            'termin_id' => (string) $day->course->termin_id,
+            'date' => $day->date->toDateString(),
+            'teilnehmer_ids' => array_values($contracts),
+        ];
+    }
 
-        foreach ($participants as $pid => $row) {
-            if (! is_array($row)) continue;
-
-            $present  = array_key_exists('present', $row) ? (bool) $row['present'] : false;
-            $srcApiId = $row['src_api_id'] ?? null;
-
-            if ($present && empty($srcApiId)) {
-                $kept[(int) $pid] = $row;
+    private function responseBody(array $response, CourseDay $day, array $contracts): ?array
+    {
+        $json = $response['data'] ?? null;
+        $body = is_array($json) ? ($json['data'] ?? null) : null;
+        $returnedIds = $body['teilnehmer_ids'] ?? null;
+        if (($response['ok'] ?? false) !== true || ! is_array($json) || ($json['ok'] ?? false) !== true || ! is_array($body)
+            || ($body['termin_id'] ?? null) !== (string) $day->course->termin_id
+            || ! is_array($returnedIds) || ! array_is_list($returnedIds)
+            || count($returnedIds) !== count($contracts)) {
+            return null;
+        }
+        foreach ($contracts as $contract) {
+            if (! in_array($contract, $returnedIds, true)) {
+                return null;
             }
         }
 
-        return $kept;
+        return $body;
     }
 
-    /**
-     * Merge-Regel:
-     * - Remote (UVS) ist Source of Truth und überschreibt lokale Werte.
-     * - Lokal bleiben nur "anwesend"-Defaults (present=true ohne src_api_id) bestehen.
-     */
-    protected function mergeRemoteOverLocal(array $localParticipants, array $remoteParticipants): array
+    private function readRows(CourseDay $day, array $contracts): ?array
     {
-        $merged = $this->keepLocalPresentOnly($localParticipants);
-
-        foreach ($remoteParticipants as $pid => $row) {
-            $merged[(int) $pid] = $row;
+        $response = $this->api->request('POST', self::ENDPOINT_LOAD, $this->payload($day, $contracts), []);
+        $body = $this->responseBody($response, $day, $contracts);
+        $items = $body['pulled']['items'] ?? null;
+        if (! is_array($items) || ! array_is_list($items)) {
+            return null;
         }
 
-        return $merged;
+        $grouped = [];
+        foreach ($items as $item) {
+            if (! is_array($item) || ! in_array($item['teilnehmer_id'] ?? null, $contracts, true)
+                || ($item['termin_id'] ?? null) !== (string) $day->course->termin_id
+                || ($item['fehl_datum_iso'] ?? null) !== $day->date->toDateString()
+                || $this->uid($item['uid'] ?? null) === null
+                || filter_var($item['institut_id'] ?? null, FILTER_VALIDATE_INT) === false) {
+                return null;
+            }
+            $grouped[$item['teilnehmer_id']][] = $item;
+        }
+
+        return $grouped;
     }
 
-    /* -------------------------------------------------------------------------
-     | Push mapping
-     * ---------------------------------------------------------------------- */
-
-    protected function mapAttendanceToUvsChangesDirtyOnly(CourseDay $day, ?array $onlyLocalPersonIds = null): array
+    private function uid(mixed $value): ?int
     {
-        $attendance   = $day->attendance_data ?? [];
-        $participants = $attendance['participants'] ?? [];
+        $uid = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
 
-        if (! is_array($participants) || empty($participants)) {
-            return [[], []];
+        return $uid === false ? null : $uid;
+    }
+
+    private function isPending(mixed $row): bool
+    {
+        return is_array($row) && in_array($row['state'] ?? null, [self::STATE_DIRTY, self::STATE_DRAFT], true);
+    }
+
+    private function matchesChange(array $item, array $change): bool
+    {
+        return (int) ($item['status'] ?? 0) === $change['status']
+            && ($item['fehl_grund'] ?? null) === $change['fehl_grund']
+            && ($item['fehl_bem'] ?? null) === $change['fehl_bem']
+            && ($item['gekommen'] ?? null) === $change['gekommen']
+            && ($item['gegangen'] ?? null) === $change['gegangen']
+            && is_numeric($item['fehl_std'] ?? null)
+            && abs((float) $item['fehl_std'] - $change['fehl_std']) < 0.01;
+    }
+
+    private function mapChange(CourseDay $day, array $row, string $contract, int $institute): ?array
+    {
+        [$start, $end, $minutes] = $this->computeCourseTimes($day);
+        $present = array_key_exists('present', $row)
+            ? (bool) $row['present']
+            : (bool) ($this->normalizeRemoteTime($row['arrived_at'] ?? null)
+                || $this->normalizeRemoteTime($row['left_at'] ?? null));
+        $excused = (bool) ($row['excused'] ?? false);
+        $late = (int) ($row['late_minutes'] ?? 0);
+        $early = (int) ($row['left_early_minutes'] ?? 0);
+        $fullyPresent = $present && ! $excused && $late === 0 && $early === 0;
+        if ($fullyPresent && $this->uid($row['src_api_id'] ?? null) === null) {
+            return null;
         }
 
-        $only = null;
-        if (is_array($onlyLocalPersonIds) && ! empty($onlyLocalPersonIds)) {
-            $only = array_map('intval', $onlyLocalPersonIds);
-        }
-
-        $terminId  = (string) $day->course->termin_id;
-        $date      = $day->date->toDateString();
-        $tutorName = $day->course->tutor
-            ? trim(($day->course->tutor->vorname ?? '') . ' ' . ($day->course->tutor->nachname ?? '') . ' (Schulnetz)')
+        $tutor = $day->course->tutor;
+        $tutorName = $tutor
+            ? trim(($tutor->vorname ?? '').' '.($tutor->nachname ?? '')).' (Schulnetz)'
             : 'Baustein-Dozent (Schulnetz)';
 
-        [$courseStart, $courseEnd, $totalMinutes] = $this->computeCourseTimes($day);
-
-        $localIds = array_keys($participants);
-
-        if ($only !== null) {
-            $localIds = array_values(array_intersect(array_map('intval', $localIds), $only));
-        }
-
-        if (empty($localIds)) {
-            return [[], []];
-        }
-
-        $persons = Person::whereIn('id', $localIds)->get()->keyBy('id');
-
-        $changes = [];
-        $pushedLocalPersonIds = [];
-
-        foreach ($participants as $localPersonId => $row) {
-            $localPersonId = (int) $localPersonId;
-            if (\App\Services\Courses\CourseLecturerAccess::hasPlan($day->course)
-                && (!is_array($row) || !in_array($row['state'] ?? null,[self::STATE_DIRTY,self::STATE_DRAFT],true))) continue;
-
-            if ($only !== null && ! in_array($localPersonId, $only, true)) {
-                continue;
-            }
-
-            $person = $persons->get($localPersonId);
-            if (! $person || ! $person->teilnehmer_id) {
-                continue;
-            }
-
-            $teilnehmerId = (string) $person->teilnehmer_id;
-            $institutId   = (int) ($person->institut_id ?? ($day->course->institut_id ?? 0));
-
-            $state     = $row['state'] ?? null;
-            $hasRemote = ! empty($row['src_api_id']);
-
-            $arrivedAt = $row['arrived_at'] ?? null;
-            $leftAt    = $row['left_at'] ?? null;
-            $hasAnyLocalTime =
-                (is_string($arrivedAt) && trim($arrivedAt) !== '' && trim($arrivedAt) !== '00:00')
-                || (is_string($leftAt) && trim($leftAt) !== '' && trim($leftAt) !== '00:00');
-
-            $present   = array_key_exists('present', $row) ? (bool) $row['present'] : $hasAnyLocalTime;
-            $excused   = (bool) ($row['excused'] ?? false);
-            $lateMin   = (int) ($row['late_minutes'] ?? 0);
-            $leftEarly = (int) ($row['left_early_minutes'] ?? 0);
-
-            $isFullyPresent = $present && ! $excused && $lateMin === 0 && $leftEarly === 0;
-
-            if ($isFullyPresent) {
-                if ($hasRemote || self::FULLY_PRESENT_AS_UPDATE) {
-                    $tnFehltageId = $teilnehmerId . '-' . $terminId;
-
-                    $changes[] = [
-                        'tn_fehltage_id' => (string) $tnFehltageId,
-                        'teilnehmer_id'  => (string) $teilnehmerId,
-                        'institut_id'    => (int) $institutId,
-                        'termin_id'      => (string) $terminId,
-                        'date'           => (string) $date,
-                        'fehl_grund'     => '',
-                        'fehl_bem'       => '',
-                        'gekommen'       => '00:00',
-                        'gegangen'       => '00:00',
-                        'fehl_std'       => 0.0,
-                        'status'         => 1,
-                        'upd_user'       => (string) $tutorName,
-                        'action'         => self::FULLY_PRESENT_AS_UPDATE ? 'update' : 'delete',
-                    ];
-
-                    $pushedLocalPersonIds[] = $localPersonId;
-                }
-
-                continue;
-            }
-
-            $fehlStd = 0.0;
-
-            if (! $present) {
-                $fehlStd = (float) ($day->std ?? 0);
-            }
-
-            if (! $present) {
-                $gekommen = '00:00';
-                $gegangen = '00:00';
-            } else {
-                $gekommen = $this->resolveTimeForPush($row, 'arrived_at', 'in', $courseStart);
-                $gegangen = $this->resolveTimeForPush($row, 'left_at', 'out', $courseEnd);
-            }
-
-            if ($present && ($leftEarly > 0 || $lateMin > 0) && $totalMinutes > 0) {
-                $fehlStd = round(($lateMin + $leftEarly) / 60, 2);
-            }
-
-            $fehlGrund = $this->mapReasonCode($present, $excused, $lateMin, $leftEarly);
-            $note      = $this->normalizeNote($row['note'] ?? null);
-
-            $tnFehltageId = $teilnehmerId . '-' . $terminId;
-
-            $changes[] = [
-                'tn_fehltage_id' => (string) $tnFehltageId,
-                'teilnehmer_id'  => (string) $teilnehmerId,
-                'institut_id'    => (int) $institutId,
-                'termin_id'      => (string) $terminId,
-                'date'           => (string) $date,
-                'fehl_grund'     => (string) $fehlGrund,
-                'fehl_bem'       => (string) $note,
-                'gekommen'       => (string) $gekommen,
-                'gegangen'       => (string) $gegangen,
-                'fehl_std'       => (float) $fehlStd,
-                'status'         => 1,
-                'upd_user'       => (string) $tutorName,
-                'action'         => 'update',
-            ];
-
-            $pushedLocalPersonIds[] = $localPersonId;
-        }
-
-        $pushedLocalPersonIds = array_values(array_unique($pushedLocalPersonIds));
-
-        return [$changes, $pushedLocalPersonIds];
+        return $this->attemptTarget($day, $contract) + [
+            'tn_fehltage_id' => $contract.'-'.$day->course->termin_id,
+            'institut_id' => $institute,
+            'fehl_grund' => $fullyPresent ? '' : $this->mapReasonCode($present, $excused, $late, $early),
+            'fehl_bem' => $fullyPresent ? '' : $this->normalizeNote($row['note'] ?? null),
+            'gekommen' => $present && ! $fullyPresent ? $this->resolveTimeForPush($row, 'arrived_at', 'in', $start) : '00:00',
+            'gegangen' => $present && ! $fullyPresent ? $this->resolveTimeForPush($row, 'left_at', 'out', $end) : '00:00',
+            'fehl_std' => $present ? ($minutes > 0 ? round(($late + $early) / 60, 2) : 0.0) : (float) ($day->std ?? 0),
+            'status' => 1,
+            'upd_user' => $tutorName,
+            'action' => $fullyPresent ? 'delete' : 'update',
+        ];
     }
 
-    protected function markRowsSyncedAfterPush(CourseDay $day, array $localPersonIds): void
+    private function fromRemote(CourseDay $day, array $item, ?array $previous): array
     {
-        if (empty($localPersonIds)) return;
+        [$start, $end, $minutes] = $this->computeCourseTimes($day);
+        $arrived = $this->normalizeRemoteTime($item['gekommen'] ?? null);
+        $left = $this->normalizeRemoteTime($item['gegangen'] ?? null);
+        $arrivedAt = $this->parseTimeOnDay($day->date, $arrived);
+        $leftAt = $this->parseTimeOnDay($day->date, $left);
+        $reason = $this->reverseMapReasonCode((string) ($item['fehl_grund'] ?? ''));
+        $hasTime = (bool) ($arrivedAt || $leftAt);
+        $present = $hasTime || ($reason['present'] ?? ($minutes > 0
+            && (float) ($item['fehl_std'] ?? 0) < ($minutes / 60 - 0.01)));
+        $now = now()->toDateTimeString();
+        $row = [
+            'present' => $present,
+            'excused' => $reason['excused'] ?? false,
+            'note' => trim((string) ($item['fehl_bem'] ?? '')),
+            'timestamps' => ['in' => null, 'out' => null],
+            'arrived_at' => $arrived,
+            'left_at' => $left,
+            'src_api_id' => $this->uid($item['uid']),
+            'state' => self::STATE_REMOTE,
+            'created_at' => $previous['created_at'] ?? $now,
+            'updated_at' => $now,
+        ];
+        $this->hydrateLateEarlyMinutes($row, $start, $end, $arrivedAt, $leftAt);
 
-        $attendance   = $day->attendance_data ?? [];
-        $participants = $attendance['participants'] ?? [];
-
-        if (! is_array($participants) || empty($participants)) return;
-
-        $now = Carbon::now()->toDateTimeString();
-
-        foreach ($localPersonIds as $pid) {
-            $pid = (int) $pid;
-
-            if (! isset($participants[$pid]) || ! is_array($participants[$pid])) continue;
-
-            $participants[$pid]['state']      = self::STATE_SYNCED;
-            $participants[$pid]['updated_at'] = $now;
-        }
-
-        $attendance['participants'] = $participants;
-
-        $day->attendance_data           = $attendance;
-        $day->attendance_updated_at     = Carbon::now();
-        $day->attendance_last_synced_at = Carbon::now();
-        \App\Services\Courses\CourseLecturerAccess::runAsSystem(fn()=>$day->save());
-    }
-
-    /* -------------------------------------------------------------------------
-     | Apply SYNC response (safe)
-     * ---------------------------------------------------------------------- */
-
-    protected function applySyncResponseSafe(CourseDay $day, array $response, ?array $onlyLocalPersonIds = null): void
-    {
-        $only = null;
-        if (is_array($onlyLocalPersonIds) && ! empty($onlyLocalPersonIds)) {
-            $only = array_map('intval', $onlyLocalPersonIds);
-        }
-
-        $outerData = $response['data'] ?? [];
-        $innerData = $outerData['data'] ?? $outerData;
-
-        $pulled  = $innerData['pulled'] ?? null;
-        $items   = (is_array($pulled) && ! empty($pulled['items'])) ? $pulled['items'] : [];
-
-        $pushed  = $innerData['pushed'] ?? null;
-        $results = is_array($pushed) ? ($pushed['results'] ?? []) : [];
-
-        if (empty($items) && empty($results)) {
-            return;
-        }
-
-        $attendance   = $day->attendance_data ?? [];
-        $participants = $attendance['participants'] ?? [];
-        if (! is_array($participants)) $participants = [];
-
-        $targetLocalIds = array_map('intval', array_keys($participants));
-        if ($only !== null) {
-            $targetLocalIds = array_values(array_intersect($targetLocalIds, $only));
-        }
-        if (empty($targetLocalIds)) return;
-
-        $persons = Person::whereIn('id', $targetLocalIds)->get()->keyBy('id');
-
-        $tnToLocal = [];
-        foreach ($targetLocalIds as $localId) {
-            $p = $persons->get($localId);
-            if ($p && ! empty($p->teilnehmer_id)) {
-                $tnToLocal[(string) $p->teilnehmer_id][] = $localId;
-            }
-        }
-
-        $now    = Carbon::now();
-        $nowStr = $now->toDateTimeString();
-        $dayIso = $day->date?->toDateString();
-
-        [$courseStart, $courseEnd, $totalMinutes] = $this->computeCourseTimes($day);
-
-        // 1) pushed.results: src_api_id/state aktualisieren (dirty bleibt dirty)
-        foreach ($results as $result) {
-            $uid          = $result['uid'] ?? null;
-            $teilnehmerId = $result['teilnehmer_id'] ?? null;
-            $action       = $result['action'] ?? null;
-
-            if (! $teilnehmerId || empty($tnToLocal[(string) $teilnehmerId])) continue;
-
-            foreach ($tnToLocal[(string) $teilnehmerId] as $localPersonId) {
-                $row = $participants[$localPersonId] ?? [];
-
-                $state   = $row['state'] ?? null;
-
-                if ($action === 'deleted') {
-                    $row['src_api_id']         = null;
-                    $row['state']              = null;
-                    $row['present']            = true;
-                    $row['excused']            = false;
-                    $row['late_minutes']       = 0;
-                    $row['left_early_minutes'] = 0;
-                    $row['arrived_at']         = null;
-                    $row['left_at']            = null;
-                } else {
-                    if ($uid) $row['src_api_id'] = $uid;
-                    $row['state'] = self::STATE_SYNCED;
-                }
-
-                $row['updated_at'] = $nowStr;
-                $participants[$localPersonId] = $row;
-            }
-        }
-
-        // 2) pulled.items übernehmen (aber nicht über dirty/draft)
-        foreach ($items as $item) {
-            $uid          = $item['uid']            ?? null;
-            $teilnehmerId = $item['teilnehmer_id']  ?? null;
-            $fehlDatumIso = $item['fehl_datum_iso'] ?? null;
-
-            if (! $teilnehmerId || empty($tnToLocal[(string) $teilnehmerId])) continue;
-            if ($dayIso && $fehlDatumIso && $fehlDatumIso !== $dayIso) continue;
-
-            $fehlStdRemote   = (float) ($item['fehl_std'] ?? 0.0);
-            $fehlGrundRemote = (string) ($item['fehl_grund'] ?? '');
-            $fehlBemRemote   = trim((string) ($item['fehl_bem'] ?? ''));
-
-            $gekommenRemote  = $this->normalizeRemoteTime($item['gekommen'] ?? null);
-            $gegangenRemote  = $this->normalizeRemoteTime($item['gegangen'] ?? null);
-
-            $gekommenCarbon = $this->parseTimeOnDay($day->date, $gekommenRemote);
-            $gegangenCarbon = $this->parseTimeOnDay($day->date, $gegangenRemote);
-
-            foreach ($tnToLocal[(string) $teilnehmerId] as $localPersonId) {
-                $row = $participants[$localPersonId] ?? [];
-
-                $state   = $row['state'] ?? null;
-
-                $row['src_api_id'] = $uid;
-                $row['state']      = self::STATE_SYNCED;
-                $row['updated_at'] = $nowStr;
-
-                if ($fehlBemRemote !== '') $row['note'] = $fehlBemRemote;
-
-                if ($gekommenRemote !== null) $row['arrived_at'] = $gekommenRemote;
-                if ($gegangenRemote !== null) $row['left_at']    = $gegangenRemote;
-
-                $this->hydrateLateEarlyMinutes($row, $courseStart, $courseEnd, $gekommenCarbon, $gegangenCarbon);
-
-                $hasAnyTime = (bool) ($gekommenCarbon || $gegangenCarbon);
-                if ($hasAnyTime) {
-                    $row['present'] = true;
-                } else {
-                    if ($totalMinutes > 0) {
-                        $totalHours     = $totalMinutes / 60.0;
-                        $row['present'] = $fehlStdRemote < ($totalHours - 0.01);
-                    } else {
-                        $row['present'] = (bool) ($row['present'] ?? false);
-                    }
-                }
-
-                $reverse = $this->reverseMapReasonCode($fehlGrundRemote);
-                if ($reverse['excused'] !== null) {
-                    $row['excused'] = $reverse['excused'];
-                }
-                if (! $hasAnyTime && $reverse['present'] !== null) {
-                    $row['present'] = $reverse['present'];
-                }
-
-                $participants[$localPersonId] = $row;
-            }
-        }
-
-        // Regel (wie besprochen):
-        // - Remote-Datensätze (mit src_api_id) bleiben bestehen.
-        // - Lokale-only Datensätze werden entfernt, außer "anwesend" (present=true) bleibt lokal bestehen.
-        foreach ($participants as $pid => $row) {
-            if (! is_array($row)) {
-                unset($participants[$pid]);
-                continue;
-            }
-
-            $srcApiId = $row['src_api_id'] ?? null;
-            $present  = array_key_exists('present', $row) ? (bool) $row['present'] : false;
-
-            if (empty($srcApiId) && ! $present) {
-                unset($participants[$pid]);
-            }
-        }
-
-$attendance['participants'] = $participants;
-
-        $day->attendance_data           = $attendance;
-        $day->attendance_updated_at     = $now;
-        $day->attendance_last_synced_at = $now;
-        \App\Services\Courses\CourseLecturerAccess::runAsSystem(fn()=>$day->save());
-    }
-
-    /* -------------------------------------------------------------------------
-     | Utilities
-     * ---------------------------------------------------------------------- */
-
-    protected function isSyncable(CourseDay $day): bool
-    {
-        return (bool) ($day->course && $day->course->termin_id && $day->date);
-    }
-
-    protected function collectTeilnehmerIds(CourseDay $day, ?array $onlyLocalPersonIds = null): array
-    {
-        $participants = $day->course->participants ?? collect();
-        if ($participants->isEmpty()) return [];
-
-        if (is_array($onlyLocalPersonIds) && ! empty($onlyLocalPersonIds)) {
-            $only = array_map('intval', $onlyLocalPersonIds);
-            $participants = $participants->filter(fn ($p) => in_array((int) $p->id, $only, true));
-        }
-
-        return $participants
-            ->map(fn ($p) => (string) $p->teilnehmer_id)
-            ->filter()
-            ->unique()
-            ->values()
-            ->toArray();
+        return $row;
     }
 
     protected function hydrateLateEarlyMinutes(array &$row, ?Carbon $courseStart, ?Carbon $courseEnd, ?Carbon $gekommenCarbon, ?Carbon $gegangenCarbon): void
