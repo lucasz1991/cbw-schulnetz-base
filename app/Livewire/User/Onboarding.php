@@ -19,6 +19,7 @@ class Onboarding extends Component
             OnboardingVideo::query()
                 ->active()
                 ->currentlyValid()
+                ->whereHas('videoFile')
                 ->orderBy('sort_order')
                 ->get()
         );
@@ -154,6 +155,7 @@ class Onboarding extends Component
             OnboardingVideo::query()
                 ->active()
                 ->currentlyValid()
+                ->whereHas('videoFile')
                 ->orderBy('sort_order')
                 ->get()
         );
@@ -204,20 +206,8 @@ class Onboarding extends Component
 
     protected function filterVideos(Collection $items): Collection
     {
-        $isEducation = !Auth::user()?->person?->isEducation();
+        $user = Auth::user();
 
-        return $items->filter(function (OnboardingVideo $video) use ($isEducation) {
-            $type = $video->setting('type');
-
-            if ($type === null || $type === '') {
-                return true;
-            }
-
-            return match ($type) {
-                'umschulung'    => $isEducation === false,
-                'weiterbildung' => $isEducation === true,
-                default         => false,
-            };
-        })->values();
+        return $items->filter(fn (OnboardingVideo $video) => $video->isVisibleTo($user))->values();
     }
 }

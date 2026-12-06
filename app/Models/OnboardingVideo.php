@@ -121,4 +121,27 @@ class OnboardingVideo extends Model
         $settings = $this->settings ?? [];
         return $settings[$key] ?? $default;
     }
+
+    public function isVisibleTo(?User $user): bool
+    {
+        $type = $this->setting('type');
+
+        if ($type === null || $type === '') {
+            return true;
+        }
+
+        $person = $user?->person;
+        if (! $person) {
+            return false;
+        }
+
+        $modules = $person->programdata['tn_baust'] ?? [];
+        $isEducation = is_array($modules) && count($modules) > 20;
+
+        return match ($type) {
+            'weiterbildung' => $isEducation,
+            'umschulung' => ! $isEducation,
+            default => false,
+        };
+    }
 }
