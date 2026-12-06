@@ -10,6 +10,7 @@ use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Bootstrap\LoadConfiguration;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Tests\TestCase;
 
 class OnboardingVideoVisibilityTest extends TestCase
@@ -63,8 +64,12 @@ class OnboardingVideoVisibilityTest extends TestCase
             $table->string('type');
             $table->string('name');
             $table->string('path');
+            $table->string('disk')->nullable();
             $table->timestamps();
         });
+        (require database_path('migrations/2026_01_15_081042_create_onboarding_video_views_table.php'))->up();
+        Storage::fake('public');
+        Storage::disk('public')->put('test.mp4', 'test video');
     }
 
     public function test_both_groups_get_their_own_videos_and_the_navigation_uses_the_same_rule(): void
@@ -74,10 +79,10 @@ class OnboardingVideoVisibilityTest extends TestCase
         $all = OnboardingVideo::create(['title' => 'Alle', 'settings' => ['type' => null]]);
 
         foreach ([$education, $retraining, $all] as $video) {
-            $video->files()->create(['type' => 'onboarding_video', 'name' => 'test.mp4', 'path' => 'test.mp4']);
+            $video->files()->create(['type' => 'onboarding_video', 'name' => 'test.mp4', 'path' => 'test.mp4', 'disk' => 'public']);
         }
 
-        foreach ([19 => [$retraining->id, $all->id], 20 => [$retraining->id, $all->id], 21 => [$education->id, $all->id]] as $count => $expected) {
+        foreach ([0 => [$education->id, $all->id], 24 => [$education->id, $all->id], 25 => [$education->id, $all->id], 26 => [$retraining->id, $all->id]] as $count => $expected) {
             $user = User::create(['name' => 'Test '.$count, 'role' => 'guest']);
             Person::withoutEvents(fn () => Person::create([
                 'user_id' => $user->id,
@@ -90,6 +95,15 @@ class OnboardingVideoVisibilityTest extends TestCase
 
             $this->assertEqualsCanonicalizing($expected, $visible->pluck('id')->all());
             $this->assertTrue($user->isVideoActive());
+
+            $component->mount();
+            $html = $component->render()->with([
+                'selectedVideoId' => $component->selectedVideoId,
+                'startAtSeconds' => $component->startAtSeconds,
+            ])->render();
+            $this->assertStringContainsString('Alle', $html);
+            $this->assertSame($count <= 25, (bool) preg_match('/>\s*Weiterbildung\s*</u', $html));
+            $this->assertSame($count > 25, (bool) preg_match('/>\s*Umschulung\s*</u', $html));
         }
 
         $user = User::create(['name' => 'Ohne Person', 'role' => 'guest']);

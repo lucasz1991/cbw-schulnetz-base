@@ -136,11 +136,11 @@ class OnboardingVideo extends Model
         }
 
         $modules = $person->programdata['tn_baust'] ?? [];
-        $isEducation = is_array($modules) && count($modules) > 20;
+        $isRetraining = is_array($modules) && count($modules) > 25;
 
         return match ($type) {
-            'weiterbildung' => $isEducation,
-            'umschulung' => ! $isEducation,
+            'weiterbildung' => ! $isRetraining,
+            'umschulung' => $isRetraining,
             default => false,
         };
     }
