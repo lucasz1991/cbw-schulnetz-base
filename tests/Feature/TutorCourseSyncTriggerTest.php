@@ -12,6 +12,7 @@ use App\Models\Person;
 use App\Models\User;
 use App\Services\ApiUvs\ApiUvsService;
 use App\Services\ApiUvs\PersonUvsSyncService;
+use App\Services\ApiUvs\VerifiedTutorLinks;
 use Carbon\Carbon;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Database\Schema\Blueprint;
@@ -225,6 +226,52 @@ class TutorCourseSyncTriggerTest extends TestCase
         $this->assertTrue($confirmed);
         $this->assertSame($confirmedAccount->id, $person->fresh()->user_id);
         Bus::assertNotDispatched(CheckPersonsCourses::class);
+    }
+
+    public function test_user_sync_imports_an_approved_tutor_id_without_a_matching_email(): void
+    {
+        $user = $this->user();
+        $user->forceFill(['status' => true])->saveQuietly();
+        $primary = $this->tutorPerson($user);
+        $alias = '2-0000002';
+        config()->set('api_sync.verified_tutor_links', [$alias => self::PERSON_ID]);
+        $api = Mockery::mock(ApiUvsService::class);
+        $api->shouldReceive('getParticipantbyMail')->once()->with($user->email)->andReturn(['ok' => true, 'data' => []]);
+        $api->shouldReceive('getPersonStatus')->once()->with(self::PERSON_ID)
+            ->andReturn(['ok' => true, 'data' => ['data' => $this->tutorStatus()]]);
+        $api->shouldReceive('getTutorProgramDataByPersonId')->once()->with(self::PERSON_ID)
+            ->andReturn(['ok' => true, 'data' => ['data' => $this->program()]]);
+        $aliasStatus = ['is_tutor' => true, 'mitarbeiter_id' => '2-000000200', 'person_id' => $alias];
+        $aliasProgram = [
+            'tutor' => $aliasStatus + ['vorname' => 'Synthetic', 'nachname' => 'Lecturer'],
+            'courses' => [['klassen_id' => 'TEST-H', 'beginn' => '2026/11/20']],
+        ];
+        $api->shouldReceive('getPersonStatus')->twice()->with($alias)
+            ->andReturn(['ok' => true, 'data' => ['data' => $aliasStatus]]);
+        $api->shouldReceive('getTutorProgramDataByPersonId')->twice()->with($alias)
+            ->andReturn(['ok' => true, 'data' => ['data' => $aliasProgram]]);
+        $this->app->instance(ApiUvsService::class, $api);
+
+        (new UserApiUpdate($user->id))->handle();
+
+        $secondary = $user->persons()->where('person_id', $alias)->sole();
+        $this->assertSame($aliasProgram, $secondary->programdata);
+        $this->assertSame($this->program(), $primary->fresh()->programdata);
+        Bus::assertDispatched(CheckPersonsCourses::class, fn ($job) => $job->personPk === $secondary->id);
+    }
+
+    public function test_verified_tutor_sync_leaves_an_existing_other_account_link_intact(): void
+    {
+        $user = $this->user();
+        $user->forceFill(['status' => true])->saveQuietly();
+        $this->tutorPerson($user);
+        $other = User::create(['name' => 'Other', 'email' => 'other@example.test', 'password' => 'password', 'role' => 'tutor']);
+        $alias = $this->tutorPerson($other, ['person_id' => '2-0000002']);
+        config()->set('api_sync.verified_tutor_links', [$alias->person_id => self::PERSON_ID]);
+        $api = Mockery::mock(ApiUvsService::class);
+
+        $this->assertTrue(app(VerifiedTutorLinks::class)->sync($user, $api)->isEmpty());
+        $this->assertEquals($other->id, $alias->fresh()->user_id);
     }
 
     private function login(): void

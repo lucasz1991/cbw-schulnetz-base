@@ -229,7 +229,8 @@ class CreateOrUpdateCourse implements ShouldQueue, ShouldBeUniqueUntilProcessing
             $tutorPerson->save();
 
             // Falls der Dozent bereits ein User-Konto (Register-Flow) besitzt:
-            if (empty($tutorPerson->user_id) && !empty($tp['email_priv'])) {
+            if (empty($tutorPerson->user_id) && !empty($tp['email_priv'])
+                && ! isset(\App\Services\ApiUvs\VerifiedTutorLinks::configured()[$tp['person_id']])) {
                 $user = User::where('email', $tp['email_priv'])->first();
                 if ($user) {
                     if (Person::query()->whereKey($tutorPerson->id)->whereNull('user_id')->update(['user_id' => $user->id])) {

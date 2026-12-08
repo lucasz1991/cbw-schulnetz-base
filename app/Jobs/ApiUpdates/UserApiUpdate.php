@@ -6,6 +6,7 @@ use App\Models\Person;
 use App\Models\User;
 use App\Services\ApiUvs\ApiUvsService;
 use App\Services\ApiUvs\PersonUvsSyncService;
+use App\Services\ApiUvs\VerifiedTutorLinks;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -47,7 +48,8 @@ class UserApiUpdate implements ShouldQueue, ShouldBeUnique
             return;
         }
 
-        $newlyLinkedPersons = $this->syncUvsPersonsByEmail($user);
+        $newlyLinkedPersons = app(VerifiedTutorLinks::class)->sync($user, app(ApiUvsService::class));
+        $newlyLinkedPersons = $newlyLinkedPersons->merge($this->syncUvsPersonsByEmail($user))->unique('id');
         $persons = $this->resolvePersonsForSync($user, $newlyLinkedPersons);
 
         if ($persons->isEmpty()) {
@@ -61,10 +63,10 @@ class UserApiUpdate implements ShouldQueue, ShouldBeUnique
         $syncService = app(PersonUvsSyncService::class);
         $results = [];
 
-        Person::withoutUserPortalRoleSync(function () use ($persons, $syncService, &$results) {
+        Person::withoutUserPortalRoleSync(function () use ($persons, $syncService, $newlyLinkedPersons, &$results) {
             foreach ($persons as $person) {
                 try {
-                    $results[] = $syncService->sync($person);
+                    $results[] = $syncService->sync($person, forceCourseCheck: $newlyLinkedPersons->contains('id', $person->id));
                 } catch (\Throwable $e) {
                     Log::error('UserApiUpdate: Person-Sync fehlgeschlagen.', [
                         'user_id' => $person->user_id,
@@ -144,11 +146,12 @@ class UserApiUpdate implements ShouldQueue, ShouldBeUnique
         }
 
         $linkedPersons = collect();
+        $verifiedLinks = VerifiedTutorLinks::configured();
 
-        Person::withoutUserPortalRoleSync(function () use ($user, $uvsPersons, &$linkedPersons) {
+        Person::withoutUserPortalRoleSync(function () use ($user, $uvsPersons, $verifiedLinks, &$linkedPersons) {
             foreach ($uvsPersons as $uvsPerson) {
                 $uvsPersonId = trim((string) ($uvsPerson->person_id ?? ''));
-                if ($uvsPersonId === '') {
+                if ($uvsPersonId === '' || isset($verifiedLinks[$uvsPersonId])) {
                     continue;
                 }
 

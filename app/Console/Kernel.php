@@ -2,6 +2,9 @@
 
 namespace App\Console;
 
+use App\Jobs\ApiUpdates\UserApiUpdate;
+use App\Models\User;
+use App\Services\ApiUvs\VerifiedTutorLinks;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Console\Kernel as ConsoleKernel;
 
@@ -29,6 +32,14 @@ class Kernel extends ConsoleKernel
 
         $schedule->command('courses:dispatch-lecturer-reminders')
             ->dailyAt('09:30')->withoutOverlapping();
+
+        $schedule->call(function (): void {
+            $anchors = array_values(VerifiedTutorLinks::configured());
+            User::query()->where('role', 'tutor')->where('status', true)
+                ->whereHas('persons', fn ($query) => $query->where('role', 'tutor')->whereIn('person_id', $anchors))
+                ->eachById(fn (User $user) => UserApiUpdate::dispatch($user->id));
+        })->name('uvs-verified-tutor-links')->hourly()->withoutOverlapping()
+            ->when(fn () => VerifiedTutorLinks::configured() !== []);
     }
 
     /**
