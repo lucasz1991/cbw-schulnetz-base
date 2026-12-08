@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Jobs\ApiUpdates\CheckPersonsCourses;
 use App\Jobs\ApiUpdates\CreateOrUpdateCourse;
 use App\Jobs\ApiUpdates\PersonApiUpdate;
+use App\Jobs\ApiUpdates\UserApiUpdate;
 use App\Livewire\Auth\Login;
 use App\Livewire\Tutor\Courses\CoursesListPreview;
 use App\Models\Person;
@@ -192,6 +193,38 @@ class TutorCourseSyncTriggerTest extends TestCase
         CheckPersonsCourses::dispatch($person->id);
         Bus::assertDispatchedTimes(CreateOrUpdateCourse::class, 2);
         Bus::assertDispatchedTimes(CheckPersonsCourses::class, 2);
+    }
+
+    public function test_email_refresh_does_not_replace_an_identity_link_confirmed_during_the_import(): void
+    {
+        $emailAccount = $this->user();
+        $confirmedAccount = User::create([
+            'name' => 'Confirmed Lecturer', 'email' => 'confirmed@example.test',
+            'password' => Hash::make('synthetic-password'), 'role' => 'tutor',
+        ]);
+        $person = $this->tutorPerson($emailAccount, ['user_id' => null]);
+        $confirmed = false;
+        Person::retrieved(function (Person $retrieved) use ($person, $confirmedAccount, &$confirmed): void {
+            if (! $confirmed && $retrieved->id === $person->id) {
+                $confirmed = true;
+                DB::table('persons')->where('id', $person->id)->update(['user_id' => $confirmedAccount->id]);
+            }
+        });
+
+        $api = Mockery::mock(ApiUvsService::class);
+        $api->shouldReceive('getParticipantbyMail')->once()->with($emailAccount->email)->andReturn([
+            'ok' => true, 'data' => ['person' => [
+                'person_id' => self::PERSON_ID, 'person_nr' => '0000777', 'institut_id' => '5',
+                'vorname' => 'Synthetic', 'nachname' => 'Lecturer',
+            ]],
+        ]);
+        $this->app->instance(ApiUvsService::class, $api);
+
+        (new UserApiUpdate($emailAccount->id))->handle();
+
+        $this->assertTrue($confirmed);
+        $this->assertSame($confirmedAccount->id, $person->fresh()->user_id);
+        Bus::assertNotDispatched(CheckPersonsCourses::class);
     }
 
     private function login(): void

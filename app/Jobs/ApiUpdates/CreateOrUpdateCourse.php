@@ -232,9 +232,10 @@ class CreateOrUpdateCourse implements ShouldQueue, ShouldBeUniqueUntilProcessing
             if (empty($tutorPerson->user_id) && !empty($tp['email_priv'])) {
                 $user = User::where('email', $tp['email_priv'])->first();
                 if ($user) {
-                    $tutorPerson->user_id = $user->id;
-                    $tutorPerson->save();
-                    $log['messages'][] = "Tutor-Person {$tutorPerson->person_id} mit User #{$user->id} verknüpft.";
+                    if (Person::query()->whereKey($tutorPerson->id)->whereNull('user_id')->update(['user_id' => $user->id])) {
+                        $user->syncPortalRoleFromPersons();
+                        $log['messages'][] = "Tutor-Person {$tutorPerson->person_id} mit User #{$user->id} verknüpft.";
+                    }
                 } else {
                     $log['messages'][] = "Kein User mit E-Mail {$tp['email_priv']} gefunden, keine Verknüpfung.";
                 }

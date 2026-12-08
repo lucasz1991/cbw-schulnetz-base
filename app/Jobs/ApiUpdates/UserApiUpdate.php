@@ -13,6 +13,7 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 class UserApiUpdate implements ShouldQueue, ShouldBeUnique
@@ -177,13 +178,23 @@ class UserApiUpdate implements ShouldQueue, ShouldBeUnique
                 $mapped = Person::mapFromUvsPayload($uvsPerson, $seedRole);
 
                 if ($person) {
-                    $person->fill($mapped);
+                    if ($wasUnlinked) {
+                        $linked = DB::transaction(function () use ($person, $user, $mapped): bool {
+                            if (! Person::withTrashed()->whereKey($person->id)->whereNull('user_id')->update(['user_id' => $user->id])) {
+                                return false;
+                            }
 
-                    if (empty($person->user_id)) {
-                        $person->user_id = $user->id;
+                            $person->user_id = $user->id;
+                            $person->fill($mapped)->saveQuietly();
+                            return true;
+                        });
+
+                        if (! $linked) {
+                            continue;
+                        }
+                    } else {
+                        $person->fill($mapped)->saveQuietly();
                     }
-
-                    $person->saveQuietly();
                 } else {
                     $person = new Person(array_merge($mapped, [
                         'user_id' => $user->id,
