@@ -171,6 +171,34 @@ class CourseLecturerImportJobTest extends TestCase
         }
     }
 
+    public function test_confirmed_uvs_missing_class_keeps_the_local_course_and_checks_again_after_cooldown(): void
+    {
+        $local = Course::withoutEvents(fn () => Course::create([
+            'title' => 'Vorhandener Kurs', 'klassen_id' => '26T01-1-BMFK', 'termin_id' => '26T01',
+            'planned_start_date' => '2026-10-19', 'planned_end_date' => '2026-11-08', 'primary_tutor_person_id' => 11,
+        ]));
+        $this->api(['ok' => false, 'status' => 404, 'data' => ['ok' => false, 'error' => 'Klasse nicht gefunden.']],
+            $this->response());
+
+        $before = $local->fresh()->getAttributes();
+        (new CreateOrUpdateCourse('26T01-1-BMFK'))->handle();
+        $this->assertSame($before, $local->fresh()->getAttributes());
+        (new CreateOrUpdateCourse('26T01-1-BMFK'))->handle();
+
+        $this->travel(21)->minutes();
+        (new CreateOrUpdateCourse('26T01-1-BMFK'))->handle();
+        $this->assertSame('ready', $local->fresh()->lecturer_plan['status']);
+    }
+
+    public function test_unexpected_404_remains_retryable(): void
+    {
+        $this->api(['ok' => false, 'status' => 404, 'data' => ['message' => 'Not Found']]);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('HTTP 404');
+        (new CreateOrUpdateCourse('26T01-1-BMFK'))->handle();
+    }
+
     /** A participant sync imported the course before UVS assigned the lecturer; the next import must show it. */
     public function test_reimport_shows_course_to_lecturer_assigned_after_first_import():void
     {

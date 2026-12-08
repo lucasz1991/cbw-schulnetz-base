@@ -107,10 +107,10 @@ class CreateOrUpdateCourse implements ShouldQueue, ShouldBeUniqueUntilProcessing
         }
 
         $cacheKey = "course-sync-cooldown:{$this->klassenId}";
-        $lastSuccessfulImport = $this->withoutCooldown ? null : Cache::get($cacheKey);
-        if ($lastSuccessfulImport !== null) {
+        $lastCheckedAt = $this->withoutCooldown ? null : Cache::get($cacheKey);
+        if ($lastCheckedAt !== null) {
             $log['status'] = 'cooldown_active';
-            $log['last_run_at'] = $lastSuccessfulImport;
+            $log['last_run_at'] = $lastCheckedAt;
             $writeLog('info');
             return;
         }
@@ -122,6 +122,14 @@ class CreateOrUpdateCourse implements ShouldQueue, ShouldBeUniqueUntilProcessing
 
         if (($res['ok'] ?? false) !== true) {
             $httpStatus = $res['status'] ?? null;
+            if ($httpStatus === 404 && data_get($res, 'data.error') === 'Klasse nicht gefunden.') {
+                $this->rememberCourseCheck($cacheKey);
+                $log['status'] = 'uvs_class_unavailable_kept_local';
+                $log['http_status'] = $httpStatus;
+                $writeLog('info');
+                return;
+            }
+
             $log['status'] = 'api_error_kept_local';
             $log['http_status'] = $httpStatus;
             $log['messages'][] = 'UVS-Kursabfrage fehlgeschlagen; lokale Kursdaten bleiben unverändert.';
@@ -400,13 +408,18 @@ class CreateOrUpdateCourse implements ShouldQueue, ShouldBeUniqueUntilProcessing
 
         $this->dispatchRelatedCourseSyncs($course, $log);
 
-        if (! $this->withoutCooldown) {
-            Cache::put($cacheKey, now()->toDateTimeString(), now()->addMinutes(self::COOLDOWN_MINUTES));
-        }
+        $this->rememberCourseCheck($cacheKey);
 
         // Fertig
         $log['status'] = 'ok';
         $writeLog('info');
+    }
+
+    private function rememberCourseCheck(string $cacheKey): void
+    {
+        if (! $this->withoutCooldown) {
+            Cache::put($cacheKey, now()->toDateTimeString(), now()->addMinutes(self::COOLDOWN_MINUTES));
+        }
     }
 
     private function dispatchRelatedCourseSyncs(Course $course, array &$log): void
