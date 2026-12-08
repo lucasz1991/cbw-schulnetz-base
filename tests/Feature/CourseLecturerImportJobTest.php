@@ -133,6 +133,44 @@ class CourseLecturerImportJobTest extends TestCase
         $this->assertSame(3,count(Access::assignments($course)));$this->assertFalse(Access::isSystemSync());
     }
 
+    public function test_failed_import_does_not_skip_the_next_attempt(): void
+    {
+        $this->api($this->response(), $this->response());
+        $fail = true;
+        Event::listen('eloquent.saving: '.Course::class, function () use (&$fail): void {
+            if ($fail) {
+                $fail = false;
+                throw new \RuntimeException('Temporary import error');
+            }
+        });
+
+        try {
+            (new CreateOrUpdateCourse('26T01-1-BMFK'))->handle();
+            $this->fail('The failed import must reach the queue worker.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('Temporary import error', $exception->getMessage());
+        }
+
+        $this->assertNull(Cache::get('course-sync-cooldown:26T01-1-BMFK'));
+        (new CreateOrUpdateCourse('26T01-1-BMFK'))->handle();
+        $this->assertSame('ready', Course::sole()->lecturer_plan['status']);
+        $this->assertTrue(Cache::has('course-sync-cooldown:26T01-1-BMFK'));
+    }
+
+    public function test_concurrent_course_job_releases_the_worker_without_calling_uvs(): void
+    {
+        $this->api();
+        $lock = Cache::lock('course-update-execution:'.sha1('26T01-1-BMFK'), 210);
+        $this->assertTrue($lock->get());
+        try {
+            $job = \Mockery::mock(\Illuminate\Contracts\Queue\Job::class);
+            $job->shouldReceive('release')->once()->with(60);
+            (new CreateOrUpdateCourse('26T01-1-BMFK'))->setJob($job)->handle();
+        } finally {
+            $lock->release();
+        }
+    }
+
     /** A participant sync imported the course before UVS assigned the lecturer; the next import must show it. */
     public function test_reimport_shows_course_to_lecturer_assigned_after_first_import():void
     {

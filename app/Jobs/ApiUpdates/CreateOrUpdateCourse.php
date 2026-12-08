@@ -27,6 +27,7 @@ class CreateOrUpdateCourse implements ShouldQueue, ShouldBeUniqueUntilProcessing
     public string $klassenId;
 
     public int $tries = 6;
+    public int $timeout = 180;
     public $backoff = [60, 300, 900];
 
     /** A lost queue row must not block this course's import forever. */
@@ -34,6 +35,7 @@ class CreateOrUpdateCourse implements ShouldQueue, ShouldBeUniqueUntilProcessing
 
     /** Cooldown: innerhalb dieses Fensters nicht erneut syncen */
     private const COOLDOWN_MINUTES = 20;
+    private const LOCK_SECONDS = 210;
 
     public bool $withoutCooldown = false;
 
@@ -52,16 +54,21 @@ class CreateOrUpdateCourse implements ShouldQueue, ShouldBeUniqueUntilProcessing
 
     public function handle(): void
     {
-        Cache::lock('course-update-execution:'.sha1($this->klassenId), 180)->block(15, function () {
+        $lock = Cache::lock('course-update-execution:'.sha1($this->klassenId), self::LOCK_SECONDS);
+        if (! $lock->get()) {
+            $this->release(60);
+            return;
+        }
+
+        try {
             \App\Services\Courses\CourseLecturerAccess::runAsSystem(fn () => $this->syncCourse());
-        });
+        } finally {
+            $lock->release();
+        }
     }
 
     private function syncCourse(): void
     {
-        /** @var ApiUvsService $api */
-        $api = app(ApiUvsService::class);
-
         // Zentrales Log-Array (wird am Ende in EINEM Log geschrieben)
         $log = [
             'klassen_id'         => $this->klassenId,
@@ -99,38 +106,25 @@ class CreateOrUpdateCourse implements ShouldQueue, ShouldBeUniqueUntilProcessing
             return;
         }
 
-        // COOLDOWN über Cache
         $cacheKey = "course-sync-cooldown:{$this->klassenId}";
-
-        if ($this->withoutCooldown) {
-            $log['messages'][] = 'Cooldown fuer manuellen Admin-Aufruf uebersprungen.';
-        } else {
-            // add() legt den Key nur an, wenn er noch nicht existiert.
-            // Rückgabe false => Cooldown aktiv -> Job überspringen.
-            if (!Cache::add($cacheKey, now()->toDateTimeString(), now()->addMinutes(self::COOLDOWN_MINUTES))) {
-                $log['status'] = 'cooldown_active';
-                $log['messages'][] = 'Abbruch: Cooldown aktiv, Kurs zuletzt vor kurzem synchronisiert.';
-                $log['last_run_at'] = Cache::get($cacheKey);
-                $writeLog('info');
-                return;
-            }
-
-            $log['messages'][] = 'Cooldown gesetzt, Kurs wird synchronisiert.';
+        $lastSuccessfulImport = $this->withoutCooldown ? null : Cache::get($cacheKey);
+        if ($lastSuccessfulImport !== null) {
+            $log['status'] = 'cooldown_active';
+            $log['last_run_at'] = $lastSuccessfulImport;
+            $writeLog('info');
+            return;
         }
 
         // ---------------------------------------------------------------------
         // 1) Daten holen (robust gegen unterschiedliche Response-Wrapper)
         // ---------------------------------------------------------------------
-        $res = $api->getCourseByKlassenId($this->klassenId);
+        $res = app(ApiUvsService::class)->getCourseByKlassenId($this->klassenId);
 
         if (($res['ok'] ?? false) !== true) {
             $httpStatus = $res['status'] ?? null;
             $log['status'] = 'api_error_kept_local';
             $log['http_status'] = $httpStatus;
             $log['messages'][] = 'UVS-Kursabfrage fehlgeschlagen; lokale Kursdaten bleiben unverändert.';
-            if (! $this->withoutCooldown) {
-                Cache::forget($cacheKey);
-            }
             $writeLog('warning');
 
             throw new \RuntimeException(
@@ -145,10 +139,6 @@ class CreateOrUpdateCourse implements ShouldQueue, ShouldBeUniqueUntilProcessing
         if (!$payloadOk && !isset($payload['course'])) {
             $log['status'] = 'invalid_payload';
             $log['messages'][] = 'Keine/ungültige Daten vom UVS-API.';
-            // Cooldown wieder freigeben, damit beim nächsten Versuch direkt neu geholt werden kann
-            if (! $this->withoutCooldown) {
-                Cache::forget($cacheKey);
-            }
             $writeLog('warning');
 
             throw new \RuntimeException('UVS-Kursabfrage lieferte keine gueltigen Daten.');
@@ -163,9 +153,6 @@ class CreateOrUpdateCourse implements ShouldQueue, ShouldBeUniqueUntilProcessing
         if (!$courseData) {
             $log['status'] = 'missing_course_data';
             $log['messages'][] = "API-Response ohne 'course'-Daten.";
-            if (! $this->withoutCooldown) {
-                Cache::forget($cacheKey);
-            }
             $writeLog('warning');
 
             throw new \RuntimeException("UVS-Kursabfrage lieferte keine 'course'-Daten.");
@@ -412,6 +399,10 @@ class CreateOrUpdateCourse implements ShouldQueue, ShouldBeUniqueUntilProcessing
         $log['messages'][]   = "Kurstage verarbeitet: total={$daysTotal}, geändert/neu={$daysChanged}.";
 
         $this->dispatchRelatedCourseSyncs($course, $log);
+
+        if (! $this->withoutCooldown) {
+            Cache::put($cacheKey, now()->toDateTimeString(), now()->addMinutes(self::COOLDOWN_MINUTES));
+        }
 
         // Fertig
         $log['status'] = 'ok';
